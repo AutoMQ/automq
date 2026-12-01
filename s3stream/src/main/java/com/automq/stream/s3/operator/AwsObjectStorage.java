@@ -93,6 +93,7 @@ import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Error;
 import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.s3.model.ServerSideEncryption;
 import software.amazon.awssdk.services.s3.model.Tagging;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyRequest;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
@@ -113,6 +114,7 @@ public class AwsObjectStorage extends AbstractObjectStorage {
     private static final int DELETE_OBJECT_ERROR_LOG_SAMPLE_LIMIT = 10;
     public static final String PATH_STYLE_KEY = "pathStyle";
     public static final String CHECKSUM_ALGORITHM_KEY = "checksumAlgorithm";
+    public static final String SERVER_SIDE_ENCRYPTION_KEY = "serverSideEncryption";
     private static final long DEFAULT_MINIMUM_THROUGHPUT_BPS = 1L * 1024 * 1024;
     // LIST, DELETE, and multipart control requests move little data on the HTTP connection and may wait on S3 processing.
     private static final long CONTROL_MINIMUM_THROUGHPUT_BPS = 1;
@@ -134,6 +136,7 @@ public class AwsObjectStorage extends AbstractObjectStorage {
     private boolean closed;
 
     private final ChecksumAlgorithm checksumAlgorithm;
+    private final ServerSideEncryption serverSideEncryption;
 
     public AwsObjectStorage(BucketURI bucketURI, Map<String, String> tagging,
         NetworkBandwidthLimiter networkInboundBandwidthLimiter, NetworkBandwidthLimiter networkOutboundBandwidthLimiter,
@@ -141,6 +144,7 @@ public class AwsObjectStorage extends AbstractObjectStorage {
         super(bucketURI, networkInboundBandwidthLimiter, networkOutboundBandwidthLimiter, readWriteIsolate, checkMode, threadPrefix);
         this.bucket = bucketURI.bucket();
         this.tagging = tagging(tagging);
+        this.serverSideEncryption = parseServerSideEncryption(bucketURI.extensionString(SERVER_SIDE_ENCRYPTION_KEY));
         List<AwsCredentialsProvider> credentialsProviders = credentialsProviders();
 
         String checksumAlgorithmStr = bucketURI.extensionString(CHECKSUM_ALGORITHM_KEY);
@@ -186,6 +190,12 @@ public class AwsObjectStorage extends AbstractObjectStorage {
     // used for test only
     AwsObjectStorage(S3AsyncClient s3Client, S3AsyncClient controlS3Client, String bucket,
         ChecksumAlgorithm checksumAlgorithm) {
+        this(s3Client, controlS3Client, bucket, checksumAlgorithm, null);
+    }
+
+    // used for test only
+    AwsObjectStorage(S3AsyncClient s3Client, S3AsyncClient controlS3Client, String bucket,
+        ChecksumAlgorithm checksumAlgorithm, ServerSideEncryption serverSideEncryption) {
         super(BucketURI.parse("0@s3://b"), NetworkBandwidthLimiter.NOOP, NetworkBandwidthLimiter.NOOP, 50, 0, true, false, false, "test");
         this.bucket = bucket;
         this.writeS3Client = s3Client;
@@ -194,8 +204,29 @@ public class AwsObjectStorage extends AbstractObjectStorage {
         this.controlClientSupplier = () -> controlS3Client;
         this.tagging = null;
         this.checksumAlgorithm = checksumAlgorithm;
+        this.serverSideEncryption = serverSideEncryption;
         this.usesCrt = false;
         this.supportsRequestTimeouts = true;
+    }
+
+    /**
+     * Resolves the {@code serverSideEncryption} bucket URI value against the S3 SDK encryption enum.
+     *
+     * @param value raw URI value, matched case-insensitively against {@link ServerSideEncryption#knownValues()}
+     * @return the matching algorithm, or {@code null} when the value is absent or blank so no SSE header is sent
+     * @throws IllegalArgumentException when the value is not a known S3 server-side encryption algorithm
+     */
+    static ServerSideEncryption parseServerSideEncryption(String value) {
+        if (StringUtils.isBlank(value)) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return ServerSideEncryption.knownValues().stream()
+            .filter(sse -> sse.toString().equalsIgnoreCase(trimmed))
+            .findFirst()
+            .orElseThrow(() -> new IllegalArgumentException("Unsupported " + SERVER_SIDE_ENCRYPTION_KEY + " '" + value
+                + "', expected one of " + ServerSideEncryption.knownValues().stream()
+                .map(ServerSideEncryption::toString).sorted().collect(Collectors.toList())));
     }
 
     public static Builder builder() {
@@ -315,6 +346,9 @@ public class AwsObjectStorage extends AbstractObjectStorage {
         if (null != tagging) {
             builder.tagging(tagging);
         }
+        if (null != serverSideEncryption) {
+            builder.serverSideEncryption(serverSideEncryption);
+        }
 
         if (hasFlexibleChecksumAlgorithm()) {
             putChecksum(builder, data);
@@ -328,10 +362,14 @@ public class AwsObjectStorage extends AbstractObjectStorage {
     }
 
     @Override
+
     CompletableFuture<String> doCreateMultipartUpload(WriteOptions options, String path) {
         CreateMultipartUploadRequest.Builder builder = CreateMultipartUploadRequest.builder().bucket(bucket).key(path);
         if (null != tagging) {
             builder.tagging(tagging);
+        }
+        if (null != serverSideEncryption) {
+            builder.serverSideEncryption(serverSideEncryption);
         }
 
         if (hasFlexibleChecksumAlgorithm()) {
