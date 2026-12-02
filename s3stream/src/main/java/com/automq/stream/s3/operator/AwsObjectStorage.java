@@ -47,7 +47,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -79,7 +78,6 @@ import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3AsyncClientBuilder;
 import software.amazon.awssdk.services.s3.S3CrtAsyncClientBuilder;
 import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
-import software.amazon.awssdk.services.s3.model.ChecksumMode;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
@@ -91,6 +89,7 @@ import software.amazon.awssdk.services.s3.model.Delete;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.NoSuchUploadException;
@@ -118,6 +117,10 @@ public class AwsObjectStorage extends AbstractObjectStorage {
     private static final int DELETE_OBJECT_ERROR_LOG_SAMPLE_LIMIT = 10;
     public static final String PATH_STYLE_KEY = "pathStyle";
     public static final String CHECKSUM_ALGORITHM_KEY = "checksumAlgorithm";
+    private static final long DEFAULT_MINIMUM_THROUGHPUT_BPS = 1L * 1024 * 1024;
+    // LIST, DELETE, and multipart control requests move little data on the HTTP connection and may wait on S3 processing.
+    private static final long CONTROL_MINIMUM_THROUGHPUT_BPS = 1;
+    private static final Duration CONTROL_MINIMUM_THROUGHPUT_TIMEOUT = Duration.ofSeconds(30);
 
     // https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
     // The maximum number of keys that can be deleted in a single request is 1000.
@@ -127,8 +130,12 @@ public class AwsObjectStorage extends AbstractObjectStorage {
     private final Tagging tagging;
     private final S3AsyncClient readS3Client;
     private final S3AsyncClient writeS3Client;
+    private final Supplier<S3AsyncClient> controlClientSupplier;
     private final boolean usesCrt;
-    private final AtomicBoolean closed = new AtomicBoolean();
+    private final boolean supportsRequestTimeouts;
+    // Guarded by the monitor used by controlClient() and doClose().
+    private S3AsyncClient controlS3Client;
+    private boolean closed;
 
     private final ChecksumAlgorithm checksumAlgorithm;
 
@@ -156,6 +163,14 @@ public class AwsObjectStorage extends AbstractObjectStorage {
         this.writeS3Client = clientSupplier.get();
         this.readS3Client = readWriteIsolate ? clientSupplier.get() : writeS3Client;
         this.usesCrt = !"netty".equals(configuration.sdkImplementation());
+        this.supportsRequestTimeouts = !"crt".equals(configuration.sdkImplementation());
+        if (usesCrt) {
+            // CRT connection health is configured per client, not per request. Create this client on its first use.
+            this.controlClientSupplier = () -> newS3Client(bucketURI, credentialsProviders, configuration.forControl());
+        } else {
+            this.controlClientSupplier = () -> readS3Client;
+            this.controlS3Client = readS3Client;
+        }
         if (usesCrt) {
             // Keep CRT alive until this storage finishes flushing and closes during JVM shutdown.
             CRT.acquireShutdownRef();
@@ -169,13 +184,22 @@ public class AwsObjectStorage extends AbstractObjectStorage {
 
     // used for test only
     AwsObjectStorage(S3AsyncClient s3Client, String bucket, ChecksumAlgorithm checksumAlgorithm) {
+        this(s3Client, s3Client, bucket, checksumAlgorithm);
+    }
+
+    // used for test only
+    AwsObjectStorage(S3AsyncClient s3Client, S3AsyncClient controlS3Client, String bucket,
+        ChecksumAlgorithm checksumAlgorithm) {
         super(BucketURI.parse("0@s3://b"), NetworkBandwidthLimiter.NOOP, NetworkBandwidthLimiter.NOOP, 50, 0, true, false, false, "test");
         this.bucket = bucket;
         this.writeS3Client = s3Client;
         this.readS3Client = s3Client;
+        this.controlS3Client = controlS3Client;
+        this.controlClientSupplier = () -> controlS3Client;
         this.tagging = null;
         this.checksumAlgorithm = checksumAlgorithm;
         this.usesCrt = false;
+        this.supportsRequestTimeouts = true;
     }
 
     public static Builder builder() {
@@ -235,25 +259,38 @@ public class AwsObjectStorage extends AbstractObjectStorage {
 
     @Override
     CompletableFuture<ByteBuf> doRangeRead(ReadOptions options, String path, long start, long end) {
-        GetObjectRequest.Builder builder = GetObjectRequest.builder().bucket(bucket).key(path).range(range(start, end));
+        return doRangeRead(options, path, start, end, (chunks, size) -> { });
+    }
 
-        if (checksumAlgorithm != ChecksumAlgorithm.UNKNOWN_TO_SDK_VERSION) {
-            builder.checksumMode(ChecksumMode.ENABLED);
-        }
+    @Override
+    CompletableFuture<ByteBuf> doRangeRead(ReadOptions options, String path, long start, long end,
+        ReadProgressListener listener) {
+        GetObjectRequest.Builder builder = GetObjectRequest.builder().bucket(bucket).key(path).range(range(start, end));
+        // Keep reads progressive; checksum validation waits for the complete response.
 
         CompletableFuture<ByteBuf> cf = new CompletableFuture<>();
         readS3Client.getObject(builder.build(), AsyncResponseTransformer.toPublisher())
             .thenAccept(responsePublisher -> {
                 // Set maxNumComponents to Integer.MAX_VALUE to avoid #consolidateIfNeeded causing a GC issue.
                 CompositeByteBuf buf = Unpooled.compositeBuffer(Integer.MAX_VALUE);
+                List<ByteBuf> chunks = new ArrayList<>();
+                boolean progressive = !requiresCompleteResponse(responsePublisher.response());
                 responsePublisher.subscribe(bytes -> {
                     // the aws client will copy DefaultHttpContent to heap ByteBuffer
-                    buf.addComponent(true, Unpooled.wrappedBuffer(bytes));
+                    ByteBuf chunk = Unpooled.wrappedBuffer(bytes);
+                    buf.addComponent(true, chunk);
+                    chunks.add(chunk);
+                    if (progressive) {
+                        notifyReadProgress(listener, chunks, buf.readableBytes());
+                    }
                 }).whenComplete((rst, ex) -> {
                     if (ex != null) {
                         buf.release();
                         cf.completeExceptionally(ex);
                     } else {
+                        if (!progressive) {
+                            notifyReadProgress(listener, chunks, buf.readableBytes());
+                        }
                         cf.complete(buf);
                     }
                 });
@@ -263,6 +300,14 @@ public class AwsObjectStorage extends AbstractObjectStorage {
                 return null;
             });
         return cf;
+    }
+
+    private static boolean requiresCompleteResponse(GetObjectResponse response) {
+        return response.sdkHttpResponse() == null || response.sdkHttpResponse().headers().keySet().stream().anyMatch(name -> {
+            String header = name.toLowerCase(Locale.ROOT);
+            return header.startsWith("x-amz-checksum-") || header.equals("content-md5")
+                || header.equals("x-amz-trailer") || header.equals("trailer");
+        });
     }
 
     @Override
@@ -308,7 +353,7 @@ public class AwsObjectStorage extends AbstractObjectStorage {
         }
 
         CreateMultipartUploadRequest request = builder.build();
-        return writeS3Client.createMultipartUpload(request).thenApply(CreateMultipartUploadResponse::uploadId);
+        return writeControlClient().createMultipartUpload(request).thenApply(CreateMultipartUploadResponse::uploadId);
     }
 
     @Override
@@ -335,15 +380,15 @@ public class AwsObjectStorage extends AbstractObjectStorage {
     @Override
     CompletableFuture<ObjectStorageCompletedPart> doUploadPartCopy(WriteOptions options, String sourcePath, String path,
         long start, long end, String uploadId, int partNumber) {
-        UploadPartCopyRequest request = UploadPartCopyRequest.builder().sourceBucket(bucket).sourceKey(sourcePath)
-            .destinationBucket(bucket).destinationKey(path).copySourceRange(range(start, end)).uploadId(uploadId).partNumber(partNumber)
-            .overrideConfiguration(
-                AwsRequestOverrideConfiguration.builder()
-                    .apiCallAttemptTimeout(Duration.ofMillis(options.apiCallAttemptTimeout()))
-                    .apiCallTimeout(Duration.ofMillis(options.apiCallAttemptTimeout())).build()
-            )
-            .build();
-        return writeS3Client.uploadPartCopy(request)
+        UploadPartCopyRequest.Builder builder = UploadPartCopyRequest.builder().sourceBucket(bucket).sourceKey(sourcePath)
+            .destinationBucket(bucket).destinationKey(path).copySourceRange(range(start, end)).uploadId(uploadId).partNumber(partNumber);
+        if (supportsRequestTimeouts) {
+            builder.overrideConfiguration(AwsRequestOverrideConfiguration.builder()
+                .apiCallAttemptTimeout(Duration.ofMillis(options.apiCallAttemptTimeout()))
+                .apiCallTimeout(Duration.ofMillis(options.apiCallAttemptTimeout())).build());
+        }
+        // Native S3 CRT uses connection timeout/health checks instead of Java SDK request deadlines.
+        return writeControlClient().uploadPartCopy(builder.build())
             .thenApply(resp -> new ObjectStorageCompletedPart(partNumber, resp.copyPartResult().eTag(), checksumValue(resp.copyPartResult())));
     }
 
@@ -355,7 +400,7 @@ public class AwsObjectStorage extends AbstractObjectStorage {
             .collect(Collectors.toList());
         CompletedMultipartUpload multipartUpload = CompletedMultipartUpload.builder().parts(completedParts).build();
         CompleteMultipartUploadRequest request = CompleteMultipartUploadRequest.builder().bucket(bucket).key(path).uploadId(uploadId).multipartUpload(multipartUpload).build();
-        return writeS3Client.completeMultipartUpload(request).thenApply(resp -> null);
+        return writeControlClient().completeMultipartUpload(request).thenApply(resp -> null);
     }
 
     public CompletableFuture<Void> doDeleteObjects(List<String> objectKeys) {
@@ -372,7 +417,7 @@ public class AwsObjectStorage extends AbstractObjectStorage {
 
         return retryOnThrottle(() -> {
             CompletableFuture<Void> cf = new CompletableFuture<>();
-            writeS3Client.deleteObjects(request)
+            writeControlClient().deleteObjects(request)
                 .thenAccept(resp -> {
                     try {
                         checkDeleteObjectsResponse(resp, objectKeys);
@@ -436,7 +481,8 @@ public class AwsObjectStorage extends AbstractObjectStorage {
             || cause instanceof SdkClientException || cause instanceof TimeoutException) {
             return Pair.of(RetryStrategy.RETRY, cause);
         }
-        if (cause instanceof IllegalArgumentException || cause instanceof ObjectNotExistException) {
+        if (cause instanceof IllegalArgumentException || cause instanceof UnsupportedOperationException
+            || cause instanceof ObjectNotExistException) {
             return Pair.of(RetryStrategy.ABORT, cause);
         }
         if (cause instanceof NoSuchUploadException) {
@@ -462,14 +508,18 @@ public class AwsObjectStorage extends AbstractObjectStorage {
     }
 
     @Override
-    void doClose() {
-        if (!closed.compareAndSet(false, true)) {
+    synchronized void doClose() {
+        if (closed) {
             return;
         }
+        closed = true;
         try {
             writeS3Client.close();
             if (readS3Client != writeS3Client) {
                 readS3Client.close();
+            }
+            if (controlS3Client != null && controlS3Client != readS3Client && controlS3Client != writeS3Client) {
+                controlS3Client.close();
             }
         } finally {
             if (usesCrt) {
@@ -478,20 +528,35 @@ public class AwsObjectStorage extends AbstractObjectStorage {
         }
     }
 
+    private synchronized S3AsyncClient controlClient() {
+        if (closed) {
+            throw new IllegalStateException("Object storage is closed");
+        }
+        if (controlS3Client == null) {
+            controlS3Client = controlClientSupplier.get();
+        }
+        return controlS3Client;
+    }
+
+    private S3AsyncClient writeControlClient() {
+        return usesCrt ? controlClient() : writeS3Client;
+    }
+
     @Override
     CompletableFuture<List<ObjectInfo>> doList(ListOptions options) {
         if (options.maxKeys() == 0) {
             return CompletableFuture.completedFuture(List.of());
         }
+        S3AsyncClient client = controlClient();
         CompletableFuture<List<ObjectInfo>> resultFuture = new CompletableFuture<>();
         List<ObjectInfo> allObjects = new ArrayList<>();
-        listNextBatch(options, null, allObjects, resultFuture);
+        listNextBatch(client, options, null, allObjects, resultFuture);
         return resultFuture;
     }
 
-    private void listNextBatch(ListOptions options, String continuationToken, List<ObjectInfo> allObjects,
+    private void listNextBatch(S3AsyncClient client, ListOptions options, String continuationToken, List<ObjectInfo> allObjects,
         CompletableFuture<List<ObjectInfo>> resultFuture) {
-        readS3Client.listObjectsV2(builder -> {
+        client.listObjectsV2(builder -> {
             builder.bucket(bucket).prefix(options.prefix());
             if (continuationToken != null) {
                 builder.continuationToken(continuationToken);
@@ -509,7 +574,7 @@ public class AwsObjectStorage extends AbstractObjectStorage {
             boolean limitReached = options.maxKeys() != ListOptions.UNLIMITED
                 && allObjects.size() >= options.maxKeys();
             if (resp.isTruncated() && !limitReached) {
-                listNextBatch(options, resp.nextContinuationToken(), allObjects, resultFuture);
+                listNextBatch(client, options, resp.nextContinuationToken(), allObjects, resultFuture);
             } else {
                 int resultSize = options.maxKeys() == ListOptions.UNLIMITED
                     ? allObjects.size() : Math.min(options.maxKeys(), allObjects.size());
@@ -841,6 +906,15 @@ public class AwsObjectStorage extends AbstractObjectStorage {
                                 double crtTargetThroughputGbps, int maxConcurrency, long crtMaxNativeMemoryBytes,
                                 Duration connectionTimeout, int numRetries,
                                 Duration apiCallTimeout, Duration apiCallAttemptTimeout) {
+        Configuration forControl() {
+            // Keep any explicitly configured health check that is already more lenient.
+            return new Configuration(sdkImplementation, Math.min(crtMinimumThroughputBps, CONTROL_MINIMUM_THROUGHPUT_BPS),
+                crtMinimumThroughputTimeout.compareTo(CONTROL_MINIMUM_THROUGHPUT_TIMEOUT) >= 0
+                    ? crtMinimumThroughputTimeout : CONTROL_MINIMUM_THROUGHPUT_TIMEOUT,
+                crtTargetThroughputGbps, maxConcurrency, crtMaxNativeMemoryBytes, connectionTimeout, numRetries,
+                apiCallTimeout, apiCallAttemptTimeout);
+        }
+
         /**
          * Reads camel-case client options from a bucket URI without altering the URI or other buckets.
          */
@@ -860,7 +934,8 @@ public class AwsObjectStorage extends AbstractObjectStorage {
                 if (healthTimeout < 2) {
                     throw new IllegalArgumentException("crtMinimumThroughputTimeoutSeconds must be at least 2");
                 }
-                builder.crtMinimumThroughputBps(Long.parseLong(uri.extensionString("crtMinimumThroughputInBps", "33554432")))
+                builder.crtMinimumThroughputBps(Long.parseLong(uri.extensionString("crtMinimumThroughputInBps",
+                    String.valueOf(DEFAULT_MINIMUM_THROUGHPUT_BPS))))
                     .crtMinimumThroughputTimeout(Duration.ofSeconds(healthTimeout));
             }
             if ("crt".equals(implementation)) {
@@ -882,7 +957,7 @@ public class AwsObjectStorage extends AbstractObjectStorage {
          */
         public static final class Builder {
             private String sdkImplementation = "crt-http";
-            private long crtMinimumThroughputBps = 32L * 1024 * 1024;
+            private long crtMinimumThroughputBps = DEFAULT_MINIMUM_THROUGHPUT_BPS;
             private Duration crtMinimumThroughputTimeout = Duration.ofSeconds(2);
             private double crtTargetThroughputGbps = 10.0;
             private int maxConcurrency = -1;

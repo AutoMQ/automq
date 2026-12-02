@@ -24,14 +24,17 @@ import org.apache.kafka.controller.stream.RouterChannelEpoch;
 import org.apache.kafka.image.MetadataDelta;
 import org.apache.kafka.image.MetadataImage;
 
+import com.automq.stream.s3.metrics.operations.S3RequestSource;
 import com.automq.stream.s3.network.GlobalNetworkBandwidthLimiters;
 import com.automq.stream.s3.operator.BucketURI;
 import com.automq.stream.s3.operator.ObjectStorage;
 import com.automq.stream.s3.operator.ObjectStorageFactory;
 import com.automq.stream.s3.wal.OpenMode;
 import com.automq.stream.s3.wal.impl.object.ObjectWALConfig;
+import com.automq.stream.s3.wal.impl.object.ObjectWALReadCache;
 import com.automq.stream.s3.wal.impl.object.ObjectWALService;
 import com.automq.stream.utils.FutureUtil;
+import com.automq.stream.utils.Systems;
 import com.automq.stream.utils.Time;
 
 import org.slf4j.Logger;
@@ -55,19 +58,22 @@ public class DefaultRouterChannelProvider implements RouterChannelProvider {
     private final Map<Short, ObjectStorage> objectStorages = new ConcurrentHashMap<>();
     private final Map<Integer, RouterChannel> routerChannels = new ConcurrentHashMap<>();
     private final String clusterId;
+    private final ObjectWALReadCache readCache;
 
     private final List<EpochListener> epochListeners = new CopyOnWriteArrayList<>();
     private volatile RouterChannelEpoch epoch = new RouterChannelEpoch(-3L, -2L, 0, 0);
 
     /**
      * Creates a provider whose local writer and remote readers share per-bucket storage clients.
+     * The startup-only readerCacheEnabled flag controls whole-object caching for all readers.
      * Bucket IDs must remain stable while offsets referencing them are retained.
      */
-    public DefaultRouterChannelProvider(int nodeId, long nodeEpoch, List<BucketURI> buckets, String clusterId) {
+    public DefaultRouterChannelProvider(int nodeId, long nodeEpoch, List<BucketURI> buckets, String clusterId, boolean readerCacheEnabled) {
         this.nodeId = nodeId;
         this.nodeEpoch = nodeEpoch;
         this.buckets = List.copyOf(buckets);
         this.clusterId = clusterId;
+        this.readCache = readerCacheEnabled ? new ObjectWALReadCache(Systems.HEAP_MEMORY_SIZE) : null;
     }
 
     @Override
@@ -103,13 +109,15 @@ public class DefaultRouterChannelProvider implements RouterChannelProvider {
                 .withBucketId(bucket.bucketId())
                 .withOpenMode(bucketReadOnly ? OpenMode.READ_ONLY : OpenMode.READ_WRITE)
                 .withType(WAL_TYPE)
-                .withManualMode(true);
+                .withSource(S3RequestSource.ROUTER_WAL)
+                .withManualMode(true)
+                .withOrder(false);
             if (!bucketReadOnly) {
                 builder.withEpoch(nodeEpoch);
             }
             ObjectWALConfig config = builder.build();
             ObjectStorage storage = objectStorage(bucket);
-            ObjectWALService wal = new ObjectWALService(Time.SYSTEM, storage, config);
+            ObjectWALService wal = new ObjectWALService(Time.SYSTEM, storage, config, false, readCache);
             try {
                 wal.start();
                 return wal;
@@ -132,6 +140,9 @@ public class DefaultRouterChannelProvider implements RouterChannelProvider {
 
     @Override
     public void close() {
+        if (readCache != null) {
+            readCache.close();
+        }
         if (routerChannel != null) {
             FutureUtil.suppress(() -> routerChannel.close().get(), LOGGER);
         }

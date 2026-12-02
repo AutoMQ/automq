@@ -21,6 +21,8 @@ package com.automq.stream.s3.operator;
 
 import com.automq.stream.s3.ByteBufAlloc;
 import com.automq.stream.s3.exceptions.ObjectNotExistException;
+import com.automq.stream.s3.metrics.operations.S3ReadPurpose;
+import com.automq.stream.s3.metrics.operations.S3RequestSource;
 import com.automq.stream.s3.network.ThrottleStrategy;
 
 import java.util.List;
@@ -114,6 +116,14 @@ public interface ObjectStorage {
     default CompletableFuture<ObjectStorageCompletedPart> uploadPartCopy(WriteOptions options, String sourcePath,
         String path, long start, long end, String uploadId, int partNumber) {
         return CompletableFuture.failedFuture(new UnsupportedOperationException());
+    }
+
+    /**
+     * Whether the target bucket supports copying a source range directly into a multipart part.
+     * Writers use range read and upload part when this operation is unavailable.
+     */
+    default boolean supportsUploadPartCopy(short targetBucketId) {
+        return true;
     }
 
     /**
@@ -305,6 +315,7 @@ public interface ObjectStorage {
         public static final short UNSET_BUCKET = (short) -2;
 
         private ThrottleStrategy throttleStrategy = ThrottleStrategy.BYPASS;
+        private S3RequestSource source = S3RequestSource.UNCLASSIFIED;
         private int allocType = ByteBufAlloc.DEFAULT;
         // timeout for one single network rpc
         private long apiCallAttemptTimeout = -1L;
@@ -317,6 +328,17 @@ public interface ObjectStorage {
         private int retryCount;
         private long requestTime = System.nanoTime();
         // write context end
+
+        /** Sets the bounded metric source; it does not change storage behavior or object metadata. */
+        public WriteOptions source(S3RequestSource source) {
+            this.source = Objects.requireNonNull(source, "source");
+            return this;
+        }
+
+        /** Returns the source carried by this request and its retries. */
+        public S3RequestSource source() {
+            return source;
+        }
 
         public WriteOptions throttleStrategy(ThrottleStrategy throttleStrategy) {
             this.throttleStrategy = throttleStrategy;
@@ -407,6 +429,7 @@ public interface ObjectStorage {
         public WriteOptions copy() {
             WriteOptions copy = new WriteOptions();
             copy.throttleStrategy = throttleStrategy;
+            copy.source = source;
             copy.allocType = allocType;
             copy.apiCallAttemptTimeout = apiCallAttemptTimeout;
             copy.bucketId = bucketId;
@@ -423,8 +446,47 @@ public interface ObjectStorage {
         public static final short UNSET_BUCKET = (short) -2;
 
         private ThrottleStrategy throttleStrategy = ThrottleStrategy.BYPASS;
+        private S3RequestSource source = S3RequestSource.UNCLASSIFIED;
+        private S3ReadPurpose readPurpose = S3ReadPurpose.OTHER;
         private short bucket = UNSET_BUCKET;
         private int retryCount;
+        private boolean freshRead;
+
+        /**
+         * Requires an independent GET, bypassing batching and in-flight reuse for mutable objects.
+         * Defaults to false. Bandwidth limits, read permits and retries still apply.
+         */
+        public ReadOptions freshRead(boolean freshRead) {
+            this.freshRead = freshRead;
+            return this;
+        }
+
+        /** Returns whether this request must issue an independent GET. */
+        public boolean freshRead() {
+            return freshRead;
+        }
+
+        /** Sets metric-only read purpose; it does not affect eligibility for merging. */
+        public ReadOptions readPurpose(S3ReadPurpose readPurpose) {
+            this.readPurpose = Objects.requireNonNull(readPurpose, "readPurpose");
+            return this;
+        }
+
+        /** Returns the initiating purpose carried through asynchronous reads and retries. */
+        public S3ReadPurpose readPurpose() {
+            return readPurpose;
+        }
+
+        /** Sets the bounded metric source; it does not change storage behavior or object metadata. */
+        public ReadOptions source(S3RequestSource source) {
+            this.source = Objects.requireNonNull(source, "source");
+            return this;
+        }
+
+        /** Returns the source carried by this request and its retries. */
+        public S3RequestSource source() {
+            return source;
+        }
 
         public ReadOptions throttleStrategy(ThrottleStrategy throttleStrategy) {
             this.throttleStrategy = throttleStrategy;
@@ -458,6 +520,9 @@ public interface ObjectStorage {
         public ReadOptions copy() {
             ReadOptions copy = new ReadOptions();
             copy.throttleStrategy = throttleStrategy;
+            copy.source = source;
+            copy.readPurpose = readPurpose;
+            copy.freshRead = freshRead;
             copy.bucket = bucket;
             copy.retryCount = retryCount;
             return copy;

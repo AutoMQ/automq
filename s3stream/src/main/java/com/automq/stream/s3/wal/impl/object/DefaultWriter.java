@@ -21,6 +21,8 @@ package com.automq.stream.s3.wal.impl.object;
 
 import com.automq.stream.RecyclingByteBufSeqAlloc;
 import com.automq.stream.s3.ByteBufAlloc;
+import com.automq.stream.s3.metrics.Metrics;
+import com.automq.stream.s3.metrics.MetricsLevel;
 import com.automq.stream.s3.metrics.stats.StorageOperationStats;
 import com.automq.stream.s3.model.StreamRecordBatch;
 import com.automq.stream.s3.operator.ObjectStorage;
@@ -51,8 +53,10 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentNavigableMap;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -67,6 +71,8 @@ import java.util.stream.Collectors;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.CompositeByteBuf;
 import io.netty.buffer.Unpooled;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.Attributes;
 
 import static com.automq.stream.s3.ByteBufAlloc.S3_WAL;
 import static com.automq.stream.s3.wal.common.RecordHeader.RECORD_HEADER_SIZE;
@@ -75,6 +81,15 @@ import static com.automq.stream.s3.wal.impl.object.ObjectUtils.ceilAlignOffset;
 
 public class DefaultWriter implements Writer {
     private static final Logger LOGGER = LoggerFactory.getLogger(DefaultWriter.class);
+    private static final AttributeKey<String> WAL_TYPE = AttributeKey.stringKey("wal_type");
+    private static final AttributeKey<Long> BUCKET_ID = AttributeKey.longKey("bucket_id");
+    private static final AttributeKey<Long> WAL_NODE_ID = AttributeKey.longKey("wal_node_id");
+    private static final Metrics.LongGaugeBundle UNFLUSHED_BYTES = Metrics.instance()
+        .longGauge("kafka_stream_object_wal_unflushed_bytes",
+            "Object WAL bytes awaiting append completion, including record headers", "bytes");
+    private static final Metrics.LongGaugeBundle MAX_UNFLUSHED_BYTES = Metrics.instance()
+        .longGauge("kafka_stream_object_wal_max_unflushed_bytes",
+            "Configured object WAL unflushed byte limit", "bytes");
 
     private static final long DEFAULT_LOCK_WARNING_TIMEOUT = TimeUnit.MILLISECONDS.toNanos(5);
     private static final long DEFAULT_UPLOAD_WARNING_TIMEOUT = TimeUnit.SECONDS.toNanos(5);
@@ -94,12 +109,14 @@ public class DefaultWriter implements Writer {
 
     private final AtomicLong objectDataBytes = new AtomicLong();
     private final AtomicLong bufferedDataBytes = new AtomicLong();
+    private Metrics.LongGaugeBundle.LongGauge unflushedBytesGauge;
+    private Metrics.LongGaugeBundle.LongGauge maxUnflushedBytesGauge;
 
     protected volatile boolean fenced;
     private volatile State state = State.NOT_STARTED;
 
     private Bulk activeBulk = null;
-    private Bulk lastInActiveBulk = null;
+    private final Set<Bulk> uncompletedBulks = ConcurrentHashMap.newKeySet();
     private long lastBulkForceUploadNanos;
     private final long batchNanos;
     private final boolean manualMode;
@@ -173,6 +190,16 @@ public class DefaultWriter implements Writer {
 
         startMonitor();
 
+        Attributes metricAttributes = Attributes.builder()
+            .put(WAL_TYPE, config.type().isEmpty() ? "default" : config.type())
+            .put(BUCKET_ID, (long) config.bucketId())
+            .put(WAL_NODE_ID, (long) config.nodeId())
+            .build();
+        unflushedBytesGauge = UNFLUSHED_BYTES.register(MetricsLevel.INFO, metricAttributes);
+        unflushedBytesGauge.record(bufferedDataBytes::get);
+        maxUnflushedBytesGauge = MAX_UNFLUSHED_BYTES.register(MetricsLevel.INFO, metricAttributes);
+        maxUnflushedBytesGauge.record(config.maxUnflushedBytes());
+
         state = State.STARTED;
     }
 
@@ -186,16 +213,18 @@ public class DefaultWriter implements Writer {
         if (monitorTask != null) {
             monitorTask.cancel(false);
         }
-        uploadActiveBulk();
-        if (lastInActiveBulk != null) {
-            try {
-                lastInActiveBulk.completeCf.get();
-            } catch (Throwable ex) {
-                LOGGER.error("Failed to flush records when close.", ex);
-            }
+        try {
+            flush().get();
+        } catch (Throwable ex) {
+            LOGGER.error("Failed to flush records when close.", ex);
         }
+        FutureUtil.suppress(() -> callbackCf.join(), LOGGER);
         FutureUtil.suppress(() -> callbackExecutor.shutdownGracefully().join(), LOGGER);
         state = State.CLOSED;
+        if (unflushedBytesGauge != null) {
+            unflushedBytesGauge.close();
+            maxUnflushedBytesGauge.close();
+        }
 
         LOGGER.info("S3WAL Writer is closed.");
     }
@@ -299,9 +328,9 @@ public class DefaultWriter implements Writer {
             if (activeBulk == null) {
                 return;
             }
+            uncompletedBulks.add(activeBulk);
             waitingUploadBulks.add(activeBulk);
             nextOffset.set(ObjectUtils.ceilAlignOffset(nextOffset.get() + activeBulk.size));
-            lastInActiveBulk = activeBulk;
             activeBulk = null;
         } finally {
             lock.writeLock().unlock();
@@ -314,7 +343,13 @@ public class DefaultWriter implements Writer {
         uploadActiveBulk();
         lock.writeLock().lock();
         try {
-            return lastInActiveBulk == null ? CompletableFuture.completedFuture(null) : lastInActiveBulk.completeCf;
+            return CompletableFuture.allOf(uncompletedBulks.stream().map(bulk -> bulk.completeCf).toArray(CompletableFuture[]::new))
+                .thenComposeAsync(ignored -> callbackCf, callbackExecutor)
+                .thenRun(() -> {
+                    if (fenced) {
+                        throw new CompletionException(new WALFencedException());
+                    }
+                });
         } finally {
             lock.writeLock().unlock();
         }
@@ -381,26 +416,53 @@ public class DefaultWriter implements Writer {
             int objectLength = objectBuffer.readableBytes();
 
             // Enable fast retry.
-            ObjectStorage.WriteOptions writeOptions = new ObjectStorage.WriteOptions().enableFastRetry(true);
+            ObjectStorage.WriteOptions writeOptions = new ObjectStorage.WriteOptions().enableFastRetry(true).source(config.source());
             String path = config.version() == 1
                 ? ObjectUtils.genShardedObjectPathV1(nodePrefix, config.epoch(), firstOffset, endOffset)
                 : ObjectUtils.genObjectPathV1(nodePrefix, config.epoch(), firstOffset, endOffset);
-            FutureUtil.propagate(objectStorage.write(writeOptions, path, objectBuffer), bulk.uploadCf);
+            CompletableFuture<ObjectStorage.WriteResult> upload = objectStorage.write(writeOptions, path, objectBuffer);
             long finalLastRecordOffset = lastRecordOffset;
-            bulk.uploadCf.whenCompleteAsync((rst, ex) -> {
+            upload.whenCompleteAsync((rst, ex) -> {
                 if (ex != null) {
                     fenced = true;
                     LOGGER.error("S3WAL upload {} fail", path, ex);
+                    bulk.uploadCf.completeExceptionally(ex);
                 } else {
                     StorageOperationStats.getInstance().appendWALWriteStats.record(time.nanoseconds() - startTime);
                     lastRecordOffset2object.put(finalLastRecordOffset, new WALObject(rst.bucket(), path, config.epoch(), firstOffset, endOffset, objectLength));
                     objectDataBytes.addAndGet(objectLength);
+                    bulk.uploadCf.complete(rst);
                 }
-                callback();
+                callback(bulk);
             }, callbackExecutor);
         } catch (Throwable ex) {
-            bulk.uploadCf.completeExceptionally(ex);
+            callbackExecutor.execute(() -> {
+                fenced = true;
+                bulk.uploadCf.completeExceptionally(ex);
+                callback(bulk);
+            });
         }
+    }
+
+    private CompletableFuture<Boolean> verifyReservation() {
+        return CompletableFuture.completedFuture(null)
+            .thenCompose(nil -> reservationService.verify(config.nodeId(), config.epoch(), config.openMode() == OpenMode.FAILOVER))
+            .handle((valid, error) -> {
+                if (error != null || !Boolean.TRUE.equals(valid)) {
+                    LOGGER.warn("S3WAL reservation check failed. Make the WAL fenced", error);
+                    fenced = true;
+                }
+                return !fenced;
+            });
+    }
+
+    private void callback(Bulk bulk) {
+        if (!config.order()) {
+            verifyReservation().thenAcceptAsync(valid -> {
+                bulk.complete(fenced ? new WALFencedException() : null);
+            }, callbackExecutor);
+        }
+        callback();
     }
 
     private void callback() {
@@ -419,26 +481,24 @@ public class DefaultWriter implements Writer {
             }
             // The inflight uploading bulks count was decreased, then trigger the upload of Bulk in waitingUploadBulks
             tryUploadBulkInWaiting();
-            return reservationService.verify(config.nodeId(), config.epoch(), config.openMode() == OpenMode.FAILOVER)
-                .whenComplete((rst, ex) -> {
-                    if (ex != null) {
-                        LOGGER.error("Unexpected S3WAL lease check fail. Make the WAL fenced", ex);
-                        fenced = true;
-                    } else if (!rst) {
-                        LOGGER.warn("The S3WAL is fenced by another nodes. Fail the following append request");
-                        fenced = true;
-                    }
-                }).exceptionally(ex -> false)
+            // Unordered records complete independently; the contiguous watermark still waits for verification.
+            return (config.order() ? verifyReservation() : CompletableFuture.allOf(
+                completedBulks.stream().map(bulk -> bulk.completeCf).toArray(CompletableFuture[]::new))
+                .handle((ignored, error) -> !fenced))
                 .thenAcceptAsync(rst -> {
                     if (fenced) {
                         Throwable ex = new WALFencedException();
                         for (Bulk bulk : completedBulks) {
-                            bulk.complete(ex);
+                            if (config.order()) {
+                                bulk.complete(ex);
+                            }
                         }
                     } else {
                         for (Bulk bulk : completedBulks) {
                             flushedOffset.set(ObjectUtils.ceilAlignOffset(bulk.endOffset()));
-                            bulk.complete(null);
+                            if (config.order()) {
+                                bulk.complete(null);
+                            }
                         }
                     }
                 }, callbackExecutor);
@@ -636,11 +696,13 @@ public class DefaultWriter implements Writer {
                     );
                 }
             }
+            records.clear();
             if (ex == null) {
                 completeCf.complete(null);
             } else {
                 completeCf.completeExceptionally(ex);
             }
+            uncompletedBulks.remove(this);
         }
     }
 

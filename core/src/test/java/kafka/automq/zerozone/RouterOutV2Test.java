@@ -19,6 +19,7 @@
 
 package kafka.automq.zerozone;
 
+import kafka.automq.AutoMQConfig;
 import kafka.automq.interceptor.ClientIdMetadata;
 import kafka.automq.interceptor.ProduceRequestArgs;
 import kafka.automq.utils.AsyncSender;
@@ -27,7 +28,10 @@ import org.apache.kafka.clients.ClientResponse;
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.compress.Compression;
+import org.apache.kafka.common.config.ConfigDef;
+import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.common.message.AutomqZoneRouterResponseData;
+import org.apache.kafka.common.message.ProduceRequestData;
 import org.apache.kafka.common.message.ProduceResponseData;
 import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.record.MemoryRecords;
@@ -44,15 +48,21 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Verifies how RouterOut V2 selects and aggregates local write paths.
@@ -62,6 +72,146 @@ public class RouterOutV2Test {
     private static final Node CURRENT_NODE = new Node(1, "localhost", 9092);
     private static final TopicPartition TOPIC_PARTITION = new TopicPartition("topic", 0);
     private static final TopicPartition REMOTE_TOPIC_PARTITION = new TopicPartition("topic", 1);
+
+    /** Closing the router unregisters its listener from the shared channel. */
+    @Test
+    public void testCloseRemovesFlushListener() {
+        StubRouterChannel channel = new StubRouterChannel();
+        RouterOutV2 router = new RouterOutV2(CURRENT_NODE, channel,
+            (topic, partition, clientId) -> CURRENT_NODE, (epoch, offset, request) -> new CompletableFuture<>(),
+            LocalWriteMode.DIRECT, new StubAsyncSender(new CompletableFuture<>()), new MockTime());
+        assertTrue(channel.flushListener != null);
+        router.close();
+        router.close();
+        assertNull(channel.flushListener);
+    }
+
+    /** Explicit flush sends a partial remote batch immediately and an empty flush sends nothing. */
+    @Test
+    public void testRemoteFlushSendsPartialBatchOnce() {
+        StubAsyncSender sender = new StubAsyncSender(new CompletableFuture<>());
+        RouterOutV2 router = new RouterOutV2(CURRENT_NODE, new StubRouterChannel(),
+            (topic, partition, clientId) -> CURRENT_NODE, (epoch, offset, request) -> new CompletableFuture<>(),
+            LocalWriteMode.DIRECT, sender, new MockTime());
+        RouterOutV2.RemoteProxy proxy = router.new RemoteProxy(new Node(2, "remote", 9092));
+        RouterOutV2.ProxyRequest request = new RouterOutV2.ProxyRequest(TOPIC_PARTITION, 1,
+            Unpooled.wrappedBuffer(new byte[] {1}),
+            new ZoneRouterProduceRequest((short) 9, (short) 0, new ProduceRequestData()),
+            1, Long.MAX_VALUE);
+        // Keep the scheduler out until the explicit notification has sent the batch.
+        synchronized (proxy) {
+            proxy.send(request);
+            assertEquals(0, sender.sendCount.get());
+            proxy.flushBatch();
+            assertEquals(1, sender.sendCount.get());
+            proxy.flushBatch();
+            assertEquals(1, sender.sendCount.get());
+        }
+    }
+
+    /** Given broker settings, defaults preserve the existing deadlines and invalid values fail validation. */
+    @Test
+    public void testRemoteLingerConfiguration() {
+        ConfigDef configDef = new ConfigDef();
+        AutoMQConfig.define(configDef);
+        String idleKey = AutoMQConfig.ZONE_ROUTER_REMOTE_IDLE_LINGER_US_CONFIG;
+        String maxKey = AutoMQConfig.ZONE_ROUTER_REMOTE_MAX_LINGER_US_CONFIG;
+
+        Map<String, Object> defaults = configDef.parse(Map.of());
+        assertEquals(1000, defaults.get(idleKey));
+        assertEquals(30000, defaults.get(maxKey));
+
+        Map<String, Object> configured = configDef.parse(Map.of(idleKey, "2000", maxKey, "10000"));
+        assertEquals(2000, configured.get(idleKey));
+        assertEquals(10000, configured.get(maxKey));
+        for (String key : List.of(idleKey, maxKey)) {
+            assertThrows(ConfigException.class, () -> configDef.parse(Map.of(key, "0")));
+            assertThrows(ConfigException.class, () -> configDef.parse(Map.of(key, "-1")));
+            assertThrows(ConfigException.class, () -> configDef.parse(Map.of(key, "1.5")));
+        }
+    }
+
+    /** Given configured linger values, batches use the idle and maximum deadlines in microseconds. */
+    @Test
+    public void testRouterCreatesBatchesWithConfiguredDeadlines() {
+        ManualNanoTime time = new ManualNanoTime();
+        RouterOutV2 defaultRouter = new RouterOutV2(CURRENT_NODE, new StubRouterChannel(), null, null,
+            LocalWriteMode.ROUTER_CHANNEL, null, time);
+        RouterOutV2.RequestBatch defaultBatch = defaultRouter.newRequestBatch(time);
+        assertEquals(1_000_000L, defaultBatch.remainingFlushDelayNanos());
+        assertFalse(defaultBatch.add(new RouterOutV2.ProxyRequest(null, 1, null, null, 0, 0)));
+        for (int i = 1; i <= 33; i++) {
+            time.nowNanos = i * 900_000L;
+            assertTrue(defaultBatch.remainingFlushDelayNanos() > 0);
+            assertFalse(defaultBatch.add(new RouterOutV2.ProxyRequest(null, 1, null, null, 0, 0)));
+        }
+        assertEquals(300_000L, defaultBatch.remainingFlushDelayNanos());
+        time.nowNanos = 30_000_000L;
+        assertEquals(0L, defaultBatch.remainingFlushDelayNanos());
+
+        time.nowNanos = 0;
+        RouterOutV2 router = new RouterOutV2(CURRENT_NODE, new StubRouterChannel(), null, null,
+            LocalWriteMode.ROUTER_CHANNEL, null, time, 1000, 10000);
+        RouterOutV2.RequestBatch batch = router.newRequestBatch(time);
+        assertFalse(batch.add(new RouterOutV2.ProxyRequest(null, 1, null, null, 0, 0)));
+        assertEquals(1_000_000L, batch.remainingFlushDelayNanos());
+        for (int i = 1; i <= 11; i++) {
+            time.nowNanos = i * 900_000L;
+            assertTrue(batch.remainingFlushDelayNanos() > 0);
+            assertFalse(batch.add(new RouterOutV2.ProxyRequest(null, 1, null, null, 0, 0)));
+        }
+        assertEquals(100_000L, batch.remainingFlushDelayNanos());
+        time.nowNanos = 10_000_000L;
+        assertEquals(0L, batch.remainingFlushDelayNanos());
+
+        time.nowNanos = 0;
+        RouterOutV2 longerIdle = new RouterOutV2(CURRENT_NODE, new StubRouterChannel(), null, null,
+            LocalWriteMode.ROUTER_CHANNEL, null, time, 2000, 10000);
+        assertEquals(2_000_000L, longerIdle.newRequestBatch(time).remainingFlushDelayNanos());
+
+        RouterOutV2 shortMaximum = new RouterOutV2(CURRENT_NODE, new StubRouterChannel(), null, null,
+            LocalWriteMode.ROUTER_CHANNEL, null, time, 1000, 100);
+        assertEquals(100_000L, shortMaximum.newRequestBatch(time).remainingFlushDelayNanos());
+    }
+
+    /**
+     * Given requests sharing one epoch, the batch size limit counts requests rather than distinct epochs.
+     */
+    @Test
+    public void testRequestBatchSizeCountsRequestsWithSameEpoch() {
+        RouterOutV2.RequestBatch batch = new RouterOutV2.RequestBatch(new MockTime(), 100_000L, 1_000_000L, 2);
+        assertFalse(batch.add(new RouterOutV2.ProxyRequest(null, 1, null, null, 0, 0)));
+        assertTrue(batch.add(new RouterOutV2.ProxyRequest(null, 1, null, null, 0, 0)));
+    }
+
+    /**
+     * Given continued arrivals, the idle deadline moves while the hard deadline still closes the batch.
+     */
+    @Test
+    public void testRequestBatchIdleAndHardDeadlines() {
+        ManualNanoTime time = new ManualNanoTime();
+        RouterOutV2.RequestBatch batch = new RouterOutV2.RequestBatch(time, 100_000L, 1_000_000L, 8192);
+        assertFalse(batch.add(new RouterOutV2.ProxyRequest(null, 1, null, null, 0, 0)));
+        time.nowNanos = 90_000L;
+        assertFalse(batch.add(new RouterOutV2.ProxyRequest(null, 1, null, null, 0, 0)));
+        assertEquals(100_000L, batch.remainingFlushDelayNanos());
+        time.nowNanos = 189_999L;
+        assertEquals(1L, batch.remainingFlushDelayNanos());
+        time.nowNanos = 190_000L;
+        assertEquals(0L, batch.remainingFlushDelayNanos());
+
+        time.nowNanos = 0;
+        batch = new RouterOutV2.RequestBatch(time, 100_000L, 1_000_000L, 8192);
+        assertFalse(batch.add(new RouterOutV2.ProxyRequest(null, 1, null, null, 0, 0)));
+        for (int i = 1; i <= 11; i++) {
+            time.nowNanos = i * 90_000L;
+            assertTrue(batch.remainingFlushDelayNanos() > 0);
+            assertFalse(batch.add(new RouterOutV2.ProxyRequest(null, 1, null, null, 0, 0)));
+        }
+        assertEquals(10_000L, batch.remainingFlushDelayNanos());
+        time.nowNanos = 1_000_000L;
+        assertEquals(0L, batch.remainingFlushDelayNanos());
+    }
 
     /**
      * Given DIRECT mode and a partition routed to the current Broker, the request writes the Partition without
@@ -77,7 +227,7 @@ public class RouterOutV2Test {
             CURRENT_NODE,
             routerChannel,
             (topic, partition, clientId) -> CURRENT_NODE,
-            (offset, request) -> {
+            (epoch, offset, request) -> {
                 localAppendCount.incrementAndGet();
                 channelOffset.set(offset);
                 return CompletableFuture.completedFuture(successResponse());
@@ -109,7 +259,7 @@ public class RouterOutV2Test {
             CURRENT_NODE,
             routerChannel,
             (topic, partition, clientId) -> CURRENT_NODE,
-            (offset, request) -> {
+            (epoch, offset, request) -> {
                 linkedAppendCount.incrementAndGet();
                 channelOffset.set(offset);
                 return CompletableFuture.completedFuture(successResponse());
@@ -143,7 +293,7 @@ public class RouterOutV2Test {
             CURRENT_NODE,
             routerChannel,
             (topic, partition, clientId) -> partition == TOPIC_PARTITION.partition() ? CURRENT_NODE : remoteNode,
-            (channelOffset, request) -> {
+            (epoch, channelOffset, request) -> {
                 directChannelOffset.set(channelOffset);
                 return directResponse;
             },
@@ -157,14 +307,15 @@ public class RouterOutV2Test {
         );
 
         routerOut.handleProduceAppendProxy(produceArgs(entries, response -> {
-            callbackCount.incrementAndGet();
             result.set(response);
+            callbackCount.incrementAndGet();
         }, (short) -1));
 
         assertNull(directChannelOffset.get());
         assertEquals(1, routerChannel.appendCount.get());
         assertEquals(0, callbackCount.get());
 
+        routerChannel.flushListener.run();
         directResponse.complete(successResponse());
         assertEquals(0, callbackCount.get());
 
@@ -189,7 +340,7 @@ public class RouterOutV2Test {
             CURRENT_NODE,
             routerChannel,
             (topic, partition, clientId) -> CURRENT_NODE,
-            (channelOffset, request) -> {
+            (epoch, channelOffset, request) -> {
                 directAppendCount.incrementAndGet();
                 return new CompletableFuture<>();
             },
@@ -221,7 +372,7 @@ public class RouterOutV2Test {
             CURRENT_NODE,
             routerChannel,
             (topic, partition, clientId) -> Node.noNode(),
-            (channelOffset, request) -> {
+            (epoch, channelOffset, request) -> {
                 localAppendCount.incrementAndGet();
                 return CompletableFuture.completedFuture(successResponse());
             },
@@ -247,7 +398,7 @@ public class RouterOutV2Test {
             CURRENT_NODE,
             new StubRouterChannel(),
             (topic, partition, clientId) -> CURRENT_NODE,
-            (channelOffset, request) -> CompletableFuture.failedFuture(
+            (epoch, channelOffset, request) -> CompletableFuture.failedFuture(
                 Errors.INVALID_PRODUCER_ID_MAPPING.exception()),
             LocalWriteMode.DIRECT,
             new FailedAsyncSender(),
@@ -260,7 +411,7 @@ public class RouterOutV2Test {
     }
 
     private static ProduceRequestArgs produceArgs(
-        java.util.function.Consumer<Map<TopicPartition, ProduceResponse.PartitionResponse>> callback,
+        Consumer<Map<TopicPartition, ProduceResponse.PartitionResponse>> callback,
         short acks
     ) {
         return produceArgs(Map.of(TOPIC_PARTITION, records()), callback, acks);
@@ -268,7 +419,7 @@ public class RouterOutV2Test {
 
     private static ProduceRequestArgs produceArgs(
         Map<TopicPartition, MemoryRecords> entries,
-        java.util.function.Consumer<Map<TopicPartition, ProduceResponse.PartitionResponse>> callback,
+        Consumer<Map<TopicPartition, ProduceResponse.PartitionResponse>> callback,
         short acks
     ) {
         return ProduceRequestArgs.builder()
@@ -312,10 +463,19 @@ public class RouterOutV2Test {
         return new ClientResponse(null, null, "remote", 0, 0, false, null, null, response);
     }
 
-    private static void waitFor(java.util.function.BooleanSupplier condition) {
-        long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    private static void waitFor(BooleanSupplier condition) {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (!condition.getAsBoolean() && System.nanoTime() < deadlineNanos) {
             Thread.onSpinWait();
+        }
+    }
+
+    private static final class ManualNanoTime extends MockTime {
+        private long nowNanos;
+
+        @Override
+        public long nanoseconds() {
+            return nowNanos;
         }
     }
 
@@ -323,6 +483,13 @@ public class RouterOutV2Test {
         private final AtomicInteger appendCount = new AtomicInteger();
         private final ByteBuf offset = Unpooled.wrappedBuffer(new byte[] {1});
         private AppendResult lastAppendResult;
+        private Runnable flushListener;
+
+        @Override
+        public Handle addFlushListener(Runnable listener) {
+            this.flushListener = listener;
+            return () -> this.flushListener = null;
+        }
 
         @Override
         public CompletableFuture<AppendResult> append(int targetNodeId, short orderHint, ByteBuf data) {
@@ -352,7 +519,7 @@ public class RouterOutV2Test {
 
     private static final class FailedAsyncSender implements AsyncSender {
         @Override
-        public <T extends AbstractRequest> CompletableFuture<org.apache.kafka.clients.ClientResponse> sendRequest(
+        public <T extends AbstractRequest> CompletableFuture<ClientResponse> sendRequest(
             Node node,
             AbstractRequest.Builder<T> requestBuilder
         ) {
@@ -370,6 +537,7 @@ public class RouterOutV2Test {
 
     private static final class StubAsyncSender implements AsyncSender {
         private final CompletableFuture<ClientResponse> response;
+        private final AtomicInteger sendCount = new AtomicInteger();
 
         private StubAsyncSender(CompletableFuture<ClientResponse> response) {
             this.response = response;
@@ -380,6 +548,7 @@ public class RouterOutV2Test {
             Node node,
             AbstractRequest.Builder<T> requestBuilder
         ) {
+            sendCount.incrementAndGet();
             return response;
         }
 

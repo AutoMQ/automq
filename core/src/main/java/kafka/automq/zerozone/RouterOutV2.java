@@ -19,9 +19,11 @@
 
 package kafka.automq.zerozone;
 
+import kafka.automq.AutoMQConfig;
 import kafka.automq.interceptor.ProduceRequestArgs;
 import kafka.automq.utils.AsyncSender;
 
+import org.apache.kafka.clients.ClientResponse;
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.message.AutomqZoneRouterRequestData;
@@ -62,19 +64,37 @@ import io.netty.buffer.Unpooled;
 public class RouterOutV2 {
     private static final Logger LOGGER = LoggerFactory.getLogger(RouterOutV2.class);
 
+
     private final Node currentNode;
     private final RouterChannel routerChannel;
-    private final Map<Node, Proxy> proxies = new ConcurrentHashMap<>();
+    private final Map<Node, RemoteProxy> proxies = new ConcurrentHashMap<>();
 
     private final LocalProxy localProxy;
     private final LocalWriteMode localWriteMode;
     private final GetRouterOutNode mapping;
     private final AsyncSender asyncSender;
     private final Time time;
+    private final RouterChannel.Handle flushListenerHandle;
+    private final long remoteIdleLingerNanos;
+    private final long remoteMaxLingerNanos;
 
     public RouterOutV2(Node currentNode, RouterChannel routerChannel, GetRouterOutNode mapping,
         NonBlockingLocalRouterHandler localRouterHandler, LocalWriteMode localWriteMode, AsyncSender asyncSender,
         Time time) {
+        this(currentNode, routerChannel, mapping, localRouterHandler, localWriteMode, asyncSender, time,
+            AutoMQConfig.ZONE_ROUTER_REMOTE_IDLE_LINGER_US_DEFAULT, AutoMQConfig.ZONE_ROUTER_REMOTE_MAX_LINGER_US_DEFAULT);
+    }
+
+    /**
+     * Creates a router with the supplied remote-batch idle and maximum linger values, in microseconds.
+     * Both values must be positive and are fixed for the lifetime of this router.
+     */
+    public RouterOutV2(Node currentNode, RouterChannel routerChannel, GetRouterOutNode mapping,
+        NonBlockingLocalRouterHandler localRouterHandler, LocalWriteMode localWriteMode, AsyncSender asyncSender,
+        Time time, int remoteIdleLingerUs, int remoteMaxLingerUs) {
+        if (remoteIdleLingerUs <= 0 || remoteMaxLingerUs <= 0) {
+            throw new IllegalArgumentException("Remote router linger values must be positive");
+        }
         this.currentNode = currentNode;
         this.routerChannel = routerChannel;
         this.mapping = mapping;
@@ -82,6 +102,18 @@ public class RouterOutV2 {
         this.localWriteMode = localWriteMode;
         this.asyncSender = asyncSender;
         this.time = time;
+        this.remoteIdleLingerNanos = TimeUnit.MICROSECONDS.toNanos(remoteIdleLingerUs);
+        this.remoteMaxLingerNanos = TimeUnit.MICROSECONDS.toNanos(remoteMaxLingerUs);
+        flushListenerHandle = routerChannel.addFlushListener(() -> proxies.values().forEach(RemoteProxy::flushBatch));
+    }
+
+    /** Unregisters this router's flush listener from the shared channel. */
+    public void close() {
+        flushListenerHandle.close();
+    }
+
+    RequestBatch newRequestBatch(Time batchTime) {
+        return new RequestBatch(batchTime, remoteIdleLingerNanos, remoteMaxLingerNanos, 8192);
     }
 
     public void handleProduceAppendProxy(ProduceRequestArgs args) {
@@ -179,7 +211,7 @@ public class RouterOutV2 {
         @Override
         public void send(ProxyRequest request) {
             ChannelOffset channelOffset = request.channelOffset == null ? null : ChannelOffset.of(request.channelOffset);
-            localRouterHandler.append(channelOffset, request.zoneRouterProduceRequest)
+            localRouterHandler.append(request.epoch, channelOffset, request.zoneRouterProduceRequest)
                 .whenComplete((resp, ex) -> {
                     if (ex != null) {
                         request.completeWithError(Errors.forException(ex));
@@ -194,9 +226,12 @@ public class RouterOutV2 {
         }
     }
 
+    /**
+     * Aggregates requests for one remote node. A timer owns one batch, while sealed batches wait in order for
+     * an in-flight permit before transmission.
+     */
     class RemoteProxy implements Proxy {
         private static final int MAX_INFLIGHT_SIZE = 64;
-        private static final long LINGER_NANOS = TimeUnit.MICROSECONDS.toNanos(100);
         private final Node node;
         private final Semaphore inflightLimiter = new Semaphore(MAX_INFLIGHT_SIZE);
         private final Queue<RequestBatch> requestBatchQueue = new ConcurrentLinkedQueue<>();
@@ -213,25 +248,46 @@ public class RouterOutV2 {
             ZeroZoneMetricsManager.recordRouterOutBytes(node.id(), request.recordSize);
             synchronized (this) {
                 if (requestBatch == null) {
-                    requestBatch = new RequestBatch(time, LINGER_NANOS, 8192);
-                    Threads.COMMON_SCHEDULER.schedule(() -> trySendRequestBatch(requestBatch), LINGER_NANOS, TimeUnit.NANOSECONDS);
+                    requestBatch = newRequestBatch(Time.SYSTEM);
+                    scheduleBatchTimer(requestBatch, Math.min(remoteIdleLingerNanos, remoteMaxLingerNanos));
                 }
                 if (requestBatch.add(request)) {
                     requestBatchQueue.add(requestBatch);
                     requestBatch = null;
-                    trySendRequestBatch(null);
+                    trySendRequestBatch();
                 }
             }
         }
 
-        private synchronized void trySendRequestBatch(RequestBatch forceSend) {
-            if (inflightLimiter.availablePermits() == 0) {
-                return;
-            }
-            if ((requestBatch != null && requestBatch.lingerTimeout())
-                || (forceSend != null && requestBatch == forceSend)) {
+        synchronized void flushBatch() {
+            if (requestBatch != null) {
                 requestBatchQueue.add(requestBatch);
                 requestBatch = null;
+                trySendRequestBatch();
+            }
+        }
+
+        private void scheduleBatchTimer(RequestBatch batch, long delayNanos) {
+            Threads.COMMON_SCHEDULER.schedule(() -> onBatchTimer(batch), delayNanos, TimeUnit.NANOSECONDS);
+        }
+
+        private synchronized void onBatchTimer(RequestBatch batch) {
+            if (requestBatch != batch) {
+                return;
+            }
+            long delayNanos = batch.remainingFlushDelayNanos();
+            if (delayNanos > 0) {
+                scheduleBatchTimer(batch, delayNanos);
+                return;
+            }
+            requestBatchQueue.add(batch);
+            requestBatch = null;
+            trySendRequestBatch();
+        }
+
+        private synchronized void trySendRequestBatch() {
+            if (inflightLimiter.availablePermits() == 0) {
+                return;
             }
             for (; ; ) {
                 RequestBatch waitingSend = requestBatchQueue.peek();
@@ -243,12 +299,14 @@ public class RouterOutV2 {
                 }
                 requestBatchQueue.poll();
                 List<CompletableFuture<Void>> futures = new ArrayList<>();
-                waitingSend.getRequests().forEach((epoch, requests) -> futures.add(batchSend(epoch, requests)));
+                for (Map.Entry<Long, List<ProxyRequest>> entry : waitingSend.getRequests().entrySet()) {
+                    futures.add(batchSend(entry.getKey(), entry.getValue()));
+                }
                 CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
                     .whenComplete((nil, ex) -> {
                         synchronized (RemoteProxy.this) {
                             inflightLimiter.release();
-                            trySendRequestBatch(null);
+                            trySendRequestBatch();
                         }
                     });
             }
@@ -264,7 +322,8 @@ public class RouterOutV2 {
                     .setVersion((short) 1)
                     .setRouteEpoch(epoch)
             );
-            return asyncSender.sendRequest(node, builder).thenAccept(clientResponse -> {
+            CompletableFuture<ClientResponse> response = asyncSender.sendRequest(node, builder);
+            return response.thenAccept(clientResponse -> {
                 if (!clientResponse.hasResponse()) {
                     LOGGER.error("[ROUTER_OUT],[NO_RESPONSE],node={},response={}", node, clientResponse);
                     // Make the producer retry send.
@@ -315,15 +374,20 @@ public class RouterOutV2 {
         private final long batchStartNanos;
 
         private final Time time;
-        private final long lingerNanos;
+        private final long idleLingerNanos;
+        private final long maxLingerNanos;
         private final long batchSize;
         private final Map<Long, List<ProxyRequest>> requests = new TreeMap<>();
+        private int requestCount;
+        private long lastEnqueueNanos;
 
-        public RequestBatch(Time time, long lingerNanos, int batchSize) {
+        public RequestBatch(Time time, long idleLingerNanos, long maxLingerNanos, int batchSize) {
             this.time = time;
-            this.lingerNanos = lingerNanos;
+            this.idleLingerNanos = idleLingerNanos;
+            this.maxLingerNanos = maxLingerNanos;
             this.batchSize = batchSize;
-            this.batchStartNanos = System.nanoTime();
+            this.batchStartNanos = time.nanoseconds();
+            this.lastEnqueueNanos = batchStartNanos;
         }
 
         /**
@@ -334,11 +398,18 @@ public class RouterOutV2 {
          */
         public boolean add(ProxyRequest request) {
             requests.computeIfAbsent(request.epoch, key -> new ArrayList<>()).add(request);
-            return requests.size() > batchSize || time.nanoseconds() - batchStartNanos >= lingerNanos;
+            lastEnqueueNanos = time.nanoseconds();
+            return ++requestCount >= batchSize;
         }
 
-        public boolean lingerTimeout() {
-            return time.nanoseconds() - batchStartNanos >= lingerNanos;
+        /**
+         * Return the time until the first idle or hard deadline, in nanoseconds.
+         * A non-positive value means the batch is ready to be sealed; it does not bound network send time.
+         */
+        public long remainingFlushDelayNanos() {
+            long nowNanos = time.nanoseconds();
+            return Math.min(maxLingerNanos - (nowNanos - batchStartNanos),
+                idleLingerNanos - (nowNanos - lastEnqueueNanos));
         }
 
         public Map<Long, List<ProxyRequest>> getRequests() {

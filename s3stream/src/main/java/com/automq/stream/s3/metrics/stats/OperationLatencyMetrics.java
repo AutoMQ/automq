@@ -22,6 +22,8 @@ package com.automq.stream.s3.metrics.stats;
 import com.automq.stream.s3.metrics.Metrics;
 import com.automq.stream.s3.metrics.MetricsLevel;
 import com.automq.stream.s3.metrics.operations.S3Operation;
+import com.automq.stream.s3.metrics.operations.S3ReadPurpose;
+import com.automq.stream.s3.metrics.operations.S3RequestSource;
 import com.automq.stream.s3.metrics.operations.S3Stage;
 import com.automq.stream.s3.metrics.wrapper.DeltaHistogram;
 
@@ -64,6 +66,25 @@ public final class OperationLatencyMetrics {
         String status, String sizeLabelName) {
         return OPERATION_LATENCY.histogram(metricsLevel,
             operationAttributes(operationType, operationName, status, sizeLabelName));
+    }
+
+    /** Registers a sized S3 request histogram with one bounded initiating source. */
+    public static DeltaHistogram request(MetricsLevel metricsLevel, S3Operation operation, String status,
+        String sizeLabelName, S3RequestSource source) {
+        return OPERATION_LATENCY.histogram(metricsLevel, Attributes.builder()
+            .putAll(operationAttributes(operation.getType().getName(), operation.getName(), status, sizeLabelName))
+            .put("source", source.name())
+            .build());
+    }
+
+    /** Registers one GET histogram per source, purpose, status, and size band. */
+    public static DeltaHistogram readRequest(MetricsLevel metricsLevel, String status,
+        String sizeLabelName, S3RequestSource source, S3ReadPurpose readPurpose) {
+        return OPERATION_LATENCY.histogram(metricsLevel, Attributes.builder()
+            .putAll(operationAttributes(S3Operation.GET_OBJECT.getType().getName(), S3Operation.GET_OBJECT.getName(), status, sizeLabelName))
+            .put("source", source.name())
+            .put("read_purpose", readPurpose.name())
+            .build());
     }
 
     public static DeltaHistogram stage(MetricsLevel metricsLevel, S3Stage stage) {
