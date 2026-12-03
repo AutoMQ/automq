@@ -68,6 +68,7 @@ import static com.automq.stream.s3.ByteBufAlloc.POOLED_MEMORY_RECORDS;
 
 public class ElasticLogFileRecords implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(ElasticLogFileRecords.class);
+    static final int FETCH_BATCH_SIZE = 512 * 1024;
 
     protected final AtomicInteger size;
     // only used for recover
@@ -197,6 +198,7 @@ public class ElasticLogFileRecords implements AutoCloseable {
      * @throws IOException
      */
     public int append(MemoryRecords records, long lastOffset) throws IOException {
+        ZeroZoneThreadLocalContext.WriteContext writeContext = ZeroZoneThreadLocalContext.writeContext().detach();
         if (!status.writable()) {
             throw new IOException("Cannot append to a fenced log segment due to status " + status);
         }
@@ -208,7 +210,6 @@ public class ElasticLogFileRecords implements AutoCloseable {
         int count = (int) (lastOffset - nextOffset());
         com.automq.stream.DefaultRecordBatch batch = new com.automq.stream.DefaultRecordBatch(count, 0, Collections.emptyMap(), records.buffer());
         AppendContext context = new AppendContext();
-        ZeroZoneThreadLocalContext.WriteContext writeContext = ZeroZoneThreadLocalContext.writeContext();
         ByteBuf linkRecord = LinkRecord.encode(writeContext.channelOffset(), records);
         if (linkRecord != null) {
             context.linkRecord(linkRecord);
@@ -216,10 +217,9 @@ public class ElasticLogFileRecords implements AutoCloseable {
         CompletableFuture<?> cf;
         try {
             cf = streamSlice.append(context, batch);
+            writeContext.trackAppend(cf);
         } catch (Throwable ex) {
             throw new IOException("Failed to append to stream " + streamSlice.stream().streamId(), ex);
-        } finally {
-            writeContext.reset();
         }
 
         size.getAndAdd(appendSize);
@@ -251,6 +251,57 @@ public class ElasticLogFileRecords implements AutoCloseable {
 
     public void seal() {
         streamSlice.seal();
+    }
+
+    /**
+     * Finds the S3Stream batch containing {@code targetOffset}, then shortens the
+     * logical slice at that batch boundary and updates the visible payload size. The underlying stream is never
+     * changed.
+     *
+     * @param targetOffset requested exclusive Kafka truncation offset within this segment
+     * @return the number of discarded payload bytes
+     * @throws IllegalArgumentException if the target is outside this segment or does not intersect a stream batch
+     * @throws IOException if the stream slice cannot be fetched or sealed
+     */
+    public int truncateTo(long targetOffset) throws IOException {
+        if (targetOffset < baseOffset || targetOffset >= nextOffset()) {
+            throw new IllegalArgumentException("target offset outside segment: " + targetOffset);
+        }
+        long sliceEnd = streamSlice.nextOffset();
+        // Stream.fetch returns the complete first batch when the start offset falls inside that batch.
+        long nextFetchOffset = targetOffset - baseOffset;
+        long truncateOffset = -1L;
+        int discardedBytes = 0;
+        while (nextFetchOffset < sliceEnd) {
+            FetchResult result;
+            try {
+                result = streamSlice.fetch(new FetchContext(), nextFetchOffset, sliceEnd, FETCH_BATCH_SIZE).get();
+            } catch (Throwable e) {
+                throw new IOException("Failed to read stream slice for truncation", FutureUtil.cause(e));
+            }
+            try {
+                if (result.recordBatchList().isEmpty()) {
+                    throw new IOException("Empty stream fetch before truncation target " + targetOffset);
+                }
+                for (RecordBatchWithContext batch : result.recordBatchList()) {
+                    if (truncateOffset == -1L) {
+                        truncateOffset = batch.baseOffset();
+                    }
+                    discardedBytes += batch.rawPayload().remaining();
+                    nextFetchOffset = batch.lastOffset();
+                }
+            } finally {
+                result.free();
+            }
+        }
+        streamSlice.seal(truncateOffset);
+        // A reloaded segment with missing persisted size uses its offset count as an estimate. Since the discarded
+        // payload size is exact, subtracting it from that estimate can underflow. Keep non-empty segments visible to
+        // the segment manager while preserving zero for a segment whose retained logical range is empty.
+        int minimumSize = truncateOffset > 0 ? 1 : 0;
+        int discardedPayloadBytes = discardedBytes;
+        size.updateAndGet(current -> Math.max(minimumSize, current - discardedPayloadBytes));
+        return discardedBytes;
     }
 
     /**
@@ -411,7 +462,6 @@ public class ElasticLogFileRecords implements AutoCloseable {
 
     static class StreamSegmentInputStream implements LogInputStream<RecordBatch> {
         @VisibleForTesting
-        protected static final int FETCH_BATCH_SIZE = 512 * 1024;
         private final ElasticLogFileRecords elasticLogFileRecords;
         private final Queue<RecordBatch> remaining = new LinkedList<>();
         private final int maxSize;

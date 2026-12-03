@@ -24,6 +24,8 @@ import com.automq.stream.s3.metrics.Metrics;
 import com.automq.stream.s3.metrics.MetricsLevel;
 import com.automq.stream.s3.metrics.S3StreamMetricsConstant;
 import com.automq.stream.s3.metrics.operations.S3Operation;
+import com.automq.stream.s3.metrics.operations.S3ReadPurpose;
+import com.automq.stream.s3.metrics.operations.S3RequestSource;
 import com.automq.stream.s3.metrics.stats.OperationLatencyMetrics;
 import com.automq.stream.s3.metrics.wrapper.DeltaHistogram;
 
@@ -50,10 +52,13 @@ final class ObjectStorageMetrics {
         .histogram("kafka_stream_read_s3_limiter_time", "Time blocked on waiting for inflight read quota", "nanoseconds");
     private static final Metrics.HistogramBundle WRITE_S3_LIMITER_TIME = Metrics.instance()
         .histogram("kafka_stream_write_s3_limiter_time", "Time blocked on waiting for inflight write quota", "nanoseconds");
-    private static final Map<String, DeltaHistogram> GET_OBJECT_SUCCESS_STATS = new ConcurrentHashMap<>();
-    private static final Map<String, DeltaHistogram> GET_OBJECT_FAILED_STATS = new ConcurrentHashMap<>();
-    private static final Map<String, DeltaHistogram> PUT_OBJECT_SUCCESS_STATS = new ConcurrentHashMap<>();
-    private static final Map<String, DeltaHistogram> PUT_OBJECT_FAILED_STATS = new ConcurrentHashMap<>();
+    // Read once at startup: changing histogram dimensions requires a process restart.
+    private static final boolean SOURCE_ATTRIBUTION_ENABLED = Boolean.getBoolean("automq.s3.metrics.source.enabled");
+    private static final boolean READ_PURPOSE_ATTRIBUTION_ENABLED = Boolean.getBoolean("automq.s3.metrics.read.purpose.enabled");
+    private static final S3RequestMetrics GET_OBJECT_STATS = new S3RequestMetrics(
+        S3Operation.GET_OBJECT, SOURCE_ATTRIBUTION_ENABLED, READ_PURPOSE_ATTRIBUTION_ENABLED);
+    private static final S3RequestMetrics PUT_OBJECT_STATS = new S3RequestMetrics(
+        S3Operation.PUT_OBJECT, SOURCE_ATTRIBUTION_ENABLED, false);
     private static final DeltaHistogram LIST_OBJECTS_SUCCESS_STATS = operationStats(
         S3Operation.LIST_OBJECTS, S3StreamMetricsConstant.LABEL_STATUS_SUCCESS);
     private static final DeltaHistogram LIST_OBJECTS_FAILED_STATS = operationStats(
@@ -94,14 +99,12 @@ final class ObjectStorageMetrics {
         DOWNLOAD_SIZE_TOTAL.add(size);
     }
 
-    static void recordGetObject(long size, boolean success, long timeNanos) {
-        objectSizeStats(GET_OBJECT_SUCCESS_STATS, GET_OBJECT_FAILED_STATS, S3Operation.GET_OBJECT, size, success)
-            .record(timeNanos);
+    static void recordGetObject(S3RequestSource source, S3ReadPurpose readPurpose, long size, boolean success, long timeNanos) {
+        GET_OBJECT_STATS.histogram(source, readPurpose, size, success).record(timeNanos);
     }
 
-    static void recordPutObject(long size, boolean success, long timeNanos) {
-        objectSizeStats(PUT_OBJECT_SUCCESS_STATS, PUT_OBJECT_FAILED_STATS, S3Operation.PUT_OBJECT, size, success)
-            .record(timeNanos);
+    static void recordPutObject(S3RequestSource source, long size, boolean success, long timeNanos) {
+        PUT_OBJECT_STATS.histogram(source, S3ReadPurpose.OTHER, size, success).record(timeNanos);
     }
 
     static void recordUploadPart(long size, boolean success, long timeNanos) {

@@ -19,6 +19,7 @@
 
 package kafka.automq.zerozone;
 
+import kafka.automq.AutoMQConfig;
 import kafka.automq.interceptor.ClientIdKey;
 import kafka.automq.interceptor.ClientIdMetadata;
 import kafka.automq.interceptor.ProduceRequestArgs;
@@ -63,8 +64,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class ZeroZoneTrafficInterceptor implements TrafficInterceptor, MetadataPublisher {
     private static final Logger LOGGER = LoggerFactory.getLogger(ZeroZoneTrafficInterceptor.class);
@@ -131,10 +130,12 @@ public class ZeroZoneTrafficInterceptor implements TrafficInterceptor, MetadataP
         this.routerIn = new RouterIn(objectStorage, kafkaApis, kafkaConfig.rack().get());
 
         // Zero Zone V2
-        this.routerInV2 = new RouterInV2(routerChannelProvider, kafkaApis, kafkaConfig.rack().get(), time);
-        this.routerOutV2 = new RouterOutV2(currentNode, routerChannelProvider.channel(), mapping::getRouteOutNode,
-            routerInV2, kafkaConfig.automq().zoneRouterLocalWriteMode(), asyncSender, time);
         this.committedEpochManager = new CommittedEpochManager(nodeId);
+        this.routerInV2 = new RouterInV2(routerChannelProvider, kafkaApis, kafkaConfig.rack().get(), time, committedEpochManager);
+        this.routerOutV2 = new RouterOutV2(currentNode, routerChannelProvider.channel(), mapping::getRouteOutNode,
+            routerInV2, kafkaConfig.automq().zoneRouterLocalWriteMode(), asyncSender, time,
+            kafkaConfig.getInt(AutoMQConfig.ZONE_ROUTER_REMOTE_IDLE_LINGER_US_CONFIG),
+            kafkaConfig.getInt(AutoMQConfig.ZONE_ROUTER_REMOTE_MAX_LINGER_US_CONFIG));
         this.routerChannelProvider.addEpochListener(committedEpochManager);
         DefaultReplayer replayer = new DefaultReplayer();
 
@@ -154,8 +155,11 @@ public class ZeroZoneTrafficInterceptor implements TrafficInterceptor, MetadataP
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
+            // New produce requests are rejected from now on, so stop advertising this node as a proxy.
+            mapping.withdraw();
             committedEpochManager.close();
             snapshotReadPartitionsManager.close();
+            routerOutV2.close();
             asyncSender.close();
         }
     }
@@ -189,16 +193,7 @@ public class ZeroZoneTrafficInterceptor implements TrafficInterceptor, MetadataP
         if (request.version() == 0) {
             return routerIn.handleZoneRouterRequest(request.metadata());
         } else {
-            ReentrantReadWriteLock.ReadLock readLock = committedEpochManager.readLock();
-            readLock.lock();
-            AtomicLong inflight = committedEpochManager.epochInflight(request.routeEpoch());
-            inflight.incrementAndGet();
-            try {
-                return routerInV2.handleZoneRouterRequest(request)
-                    .whenComplete((resp, ex) -> inflight.decrementAndGet());
-            } finally {
-                readLock.unlock();
-            }
+            return routerInV2.handleZoneRouterRequest(request);
         }
     }
 

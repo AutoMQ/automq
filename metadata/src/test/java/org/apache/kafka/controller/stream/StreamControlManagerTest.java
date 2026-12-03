@@ -83,6 +83,7 @@ import org.apache.kafka.metadata.stream.StreamTags;
 import org.apache.kafka.server.common.ApiMessageAndVersion;
 import org.apache.kafka.server.common.automq.AutoMQVersion;
 import org.apache.kafka.timeline.SnapshotRegistry;
+import org.apache.kafka.timeline.TimelineHashSet;
 
 import com.automq.stream.s3.CompositeObjectWriter;
 import com.automq.stream.s3.DataBlockIndex;
@@ -137,6 +138,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -2041,12 +2043,33 @@ public class StreamControlManagerTest {
         assertEquals(Errors.NONE.code(), result.response().errorCode());
         replay(manager, result.records());
         assertEquals(50L, manager.getStreamArchiveMetadata(STREAM0).archiveStartOffset());
-        assertEquals(0L, manager.getStreamArchiveMetadata(STREAM0).archiveMetadataEndOffset());
+        assertEquals(50L, manager.getStreamArchiveMetadata(STREAM0).archiveMetadataEndOffset());
         assertTrue(manager.updateStreamArchive(BROKER0, BROKER_EPOCH0, advance).records().isEmpty());
 
         assertEquals(Errors.STREAM_ARCHIVE_STATE_CONFLICT.code(), manager.updateStreamArchive(
             BROKER0, BROKER_EPOCH0, archiveUpdate(75L, 75L, 75L, 0L, 75L, 0L))
             .response().errorCode());
+    }
+
+    /**
+     * Given an empty Archive advances past expired objects, its metadata cursor must advance in the same record.
+     */
+    @Test
+    public void testUpdateStreamArchiveEmptyCursorAdvancesMetadataCursor() {
+        registerAlwaysSuccessEpoch(BROKER0);
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, List.of(archiveMetadata(0L, 0L, 0L, 0L, 0L, 0L, 0L).toRecord()));
+        manager.replay(new S3StreamRecord().setStreamId(STREAM0).setEpoch(EPOCH0)
+            .setRangeIndex(0).setStartOffset(100L).setStreamState(StreamState.OPENED.toByte()));
+        manager.replay(new S3StreamObjectRecord().setStreamId(STREAM0).setObjectId(10L)
+            .setStartOffset(50L).setEndOffset(150L));
+
+        ControllerResult<UpdateStreamResponse> advance = manager.updateStreamArchive(
+            BROKER0, BROKER_EPOCH0, archiveUpdate(50L, 50L, 50L, 0L, 50L, 0L));
+        replay(manager, advance.records());
+
+        assertEquals(Errors.NONE.code(), advance.response().errorCode());
+        assertEquals(50L, manager.getStreamArchiveMetadata(STREAM0).archiveMetadataEndOffset());
     }
 
     /**
@@ -2962,6 +2985,98 @@ public class StreamControlManagerTest {
         assertEquals(List.of(STREAM0, STREAM1), streams);
         streams = manager.getOpeningStreams(BROKER1).stream().map(StreamRuntimeMetadata::streamId).sorted().collect(Collectors.toList());
         assertEquals(Collections.emptyList(), streams);
+    }
+
+    /**
+     * Given repeated ownership changes, opening-stream queries remain duplicate-free and
+     * reflect close, delete, and subsequent reuse of an empty node's stream set.
+     */
+    @Test
+    public void testNodeStreamsAfterRepeatedOwnershipChanges() {
+        replayOpeningStreamRange(STREAM0, 0, BROKER0);
+        replayOpeningStreamRange(STREAM1, 0, BROKER0);
+        for (int rangeIndex = 1; rangeIndex <= 20; rangeIndex++) {
+            int owner = rangeIndex % 2 == 0 ? BROKER0 : BROKER1;
+            replayOpeningStreamRange(STREAM0, rangeIndex, owner);
+            // Replaying the current range must not add duplicate membership.
+            manager.replay(new RangeRecord().setStreamId(STREAM0).setRangeIndex(rangeIndex)
+                .setEpoch(rangeIndex).setNodeId(owner).setStartOffset(0).setEndOffset(0));
+            assertEquals(owner == BROKER0 ? Set.of(STREAM0, STREAM1) : Set.of(STREAM1),
+                manager.getOpeningStreams(BROKER0).stream().map(StreamRuntimeMetadata::streamId).collect(Collectors.toSet()));
+            assertEquals(owner == BROKER1 ? 1 : 0, manager.getOpeningStreams(BROKER1).size());
+            assertEquals(owner == BROKER1, manager.hasOpeningStreams(BROKER1));
+            assertEquals(owner == BROKER0 ? 2 : 1, manager.getOpeningStreams(BROKER0).size());
+        }
+
+        manager.replay(new RemoveS3StreamRecord().setStreamId(STREAM0));
+        assertEquals(List.of(STREAM1), manager.getOpeningStreams(BROKER0).stream()
+            .map(StreamRuntimeMetadata::streamId).collect(Collectors.toList()));
+        assertFalse(manager.hasOpeningStreams(BROKER1));
+        manager.replay(new S3StreamRecord().setStreamId(STREAM1).setRangeIndex(0)
+            .setEpoch(0).setStreamState(StreamState.CLOSED.toByte()).setStartOffset(0));
+        assertFalse(manager.hasOpeningStreams(BROKER0));
+        assertTrue(manager.getOpeningStreams(BROKER0).isEmpty());
+
+        replayOpeningStreamRange(STREAM2, 0, BROKER1);
+        assertTrue(manager.hasOpeningStreams(BROKER1));
+        assertEquals(List.of(STREAM2), manager.getOpeningStreams(BROKER1).stream()
+            .map(StreamRuntimeMetadata::streamId).collect(Collectors.toList()));
+    }
+
+    /**
+     * Given a snapshot before a node's first ownership, rollback restores membership and
+     * reuses its registered set on retry; deleting an existing stream is also reversible.
+     */
+    @Test
+    public void testNodeStreamsSnapshotRollbackReusesRegisteredSets() {
+        SnapshotRegistry registry = spy(new SnapshotRegistry(new LogContext()));
+        manager = new StreamControlManager(quorumController, registry, new LogContext(), objectControlManager,
+            clusterControlManager, featureControlManager, replicationControlManager, objectStorage, time);
+        replayOpeningStreamRange(STREAM0, 0, BROKER0);
+        registry.getOrCreateSnapshot(0);
+        clearInvocations(registry);
+
+        for (int attempt = 0; attempt < 3; attempt++) {
+            replayOpeningStreamRange(STREAM0, 1, BROKER1);
+            assertFalse(manager.hasOpeningStreams(BROKER0));
+            assertTrue(manager.hasOpeningStreams(BROKER1));
+            registry.revertToSnapshot(0);
+            assertTrue(manager.hasOpeningStreams(BROKER0));
+            assertEquals(List.of(STREAM0), manager.getOpeningStreams(BROKER0).stream()
+                .map(StreamRuntimeMetadata::streamId).collect(Collectors.toList()));
+            assertFalse(manager.hasOpeningStreams(BROKER1));
+            assertTrue(manager.getOpeningStreams(BROKER1).isEmpty());
+        }
+        assertEquals(1, registeredTimelineSetCount(registry));
+
+        registry.getOrCreateSnapshot(1);
+        manager.replay(new RemoveS3StreamRecord().setStreamId(STREAM0));
+        assertFalse(manager.hasOpeningStreams(BROKER0));
+        registry.revertToSnapshot(1);
+        assertTrue(manager.hasOpeningStreams(BROKER0));
+        assertEquals(1, manager.getOpeningStreams(BROKER0).size());
+
+        registry.reset();
+        assertFalse(manager.hasOpeningStreams(BROKER0));
+        assertFalse(manager.hasOpeningStreams(BROKER1));
+        clearInvocations(registry);
+        replayOpeningStreamRange(STREAM1, 0, BROKER1);
+        assertTrue(manager.hasOpeningStreams(BROKER1));
+        assertEquals(0, registeredTimelineSetCount(registry));
+    }
+
+    private long registeredTimelineSetCount(SnapshotRegistry registry) {
+        return Mockito.mockingDetails(registry).getInvocations().stream()
+            .filter(invocation -> invocation.getMethod().getName().equals("register")
+                && invocation.getArgument(0) instanceof TimelineHashSet<?>)
+            .count();
+    }
+
+    private void replayOpeningStreamRange(long streamId, int rangeIndex, int nodeId) {
+        manager.replay(new S3StreamRecord().setStreamId(streamId).setRangeIndex(rangeIndex)
+            .setEpoch(rangeIndex).setStreamState(StreamState.OPENED.toByte()).setStartOffset(0));
+        manager.replay(new RangeRecord().setStreamId(streamId).setRangeIndex(rangeIndex)
+            .setEpoch(rangeIndex).setNodeId(nodeId).setStartOffset(0).setEndOffset(0));
     }
 
     @Test

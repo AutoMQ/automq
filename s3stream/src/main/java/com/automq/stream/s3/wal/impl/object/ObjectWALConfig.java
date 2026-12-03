@@ -19,11 +19,14 @@
 
 package com.automq.stream.s3.wal.impl.object;
 
+import com.automq.stream.s3.metrics.operations.S3RequestSource;
 import com.automq.stream.s3.wal.OpenMode;
 import com.automq.stream.s3.wal.ReservationService;
 import com.automq.stream.utils.IdURI;
 
 import org.apache.commons.lang3.StringUtils;
+
+import java.util.Objects;
 
 public class ObjectWALConfig {
     private final String uri;
@@ -39,6 +42,10 @@ public class ObjectWALConfig {
     private final OpenMode openMode;
     private final short bucketId;
     private final String type;
+    private final S3RequestSource source;
+    private final boolean manualMode;
+    private final boolean order;
+    private final int version;
 
     public static Builder builder() {
         return new Builder();
@@ -61,6 +68,45 @@ public class ObjectWALConfig {
         this.openMode = openMode;
         this.bucketId = bucketId;
         this.type = type;
+        this.source = S3RequestSource.UNCLASSIFIED;
+        this.manualMode = false;
+        this.order = true;
+        this.version = 0;
+    }
+
+    private ObjectWALConfig(Builder builder) {
+        this.uri = builder.uri;
+        this.reservationService = builder.reservationService;
+        this.batchInterval = builder.batchInterval;
+        this.maxBytesInBatch = builder.maxBytesInBatch;
+        this.maxUnflushedBytes = builder.maxUnflushedBytes;
+        this.maxInflightUploadCount = builder.maxInflightUploadCount;
+        this.readaheadDataSize = builder.readaheadDataSize;
+        this.clusterId = builder.clusterId;
+        this.nodeId = builder.nodeId;
+        this.epoch = builder.epoch;
+        this.openMode = builder.openMode;
+        this.bucketId = builder.bucketId;
+        this.type = builder.type;
+        this.source = builder.source;
+        this.manualMode = builder.manualMode;
+        this.order = builder.order;
+        this.version = builder.version;
+    }
+
+    /** Returns the key layout version: 0 for legacy writes, or 1 for writes across 256 fixed shards. */
+    public int version() {
+        return version;
+    }
+
+    /** Returns whether callers control batching through explicit flushes instead of size or timer triggers. */
+    public boolean manualMode() {
+        return manualMode;
+    }
+
+    /** Returns whether append callbacks follow bulk submission order. */
+    public boolean order() {
+        return order;
     }
 
     public String uri() {
@@ -111,6 +157,11 @@ public class ObjectWALConfig {
         return bucketId;
     }
 
+    /** Returns the metric ownership of this WAL, independently of its object-key type. */
+    public S3RequestSource source() {
+        return source;
+    }
+
     public String type() {
         return type;
     }
@@ -129,6 +180,8 @@ public class ObjectWALConfig {
             ", openMode=" + openMode +
             ", bucketId=" + bucketId +
             ", type='" + type + '\'' +
+            ", order=" + order +
+            ", version=" + version +
             '}';
     }
 
@@ -146,8 +199,23 @@ public class ObjectWALConfig {
         private OpenMode openMode = OpenMode.READ_WRITE;
         private short bucketId;
         private String type = "";
+        private S3RequestSource source = S3RequestSource.UNCLASSIFIED;
+        private boolean manualMode;
+        private boolean order = true;
+        private int version;
 
         private Builder() {
+        }
+
+        /**
+         * Controls callback ordering across bulks (enabled by default). With ordering disabled, callers
+         * must enforce any required record ordering and read acknowledged records by their returned offsets.
+         * Recovery and confirmOffset expose only the contiguous prefix, so recovery after a crash can omit
+         * acknowledged records beyond an unfinished earlier bulk. Flush still waits for all preceding bulks.
+         */
+        public Builder withOrder(boolean order) {
+            this.order = order;
+            return this;
         }
 
         public Builder withURI(IdURI uri) {
@@ -174,6 +242,20 @@ public class ObjectWALConfig {
             if (StringUtils.isNumeric(readaheadDataSize)) {
                 withReadaheadDataSize(Integer.parseInt(readaheadDataSize));
             }
+            withVersion(Integer.parseInt(uri.extensionString("version", "0")));
+            return this;
+        }
+
+        /**
+         * Sets the key layout version: 0 (default) writes legacy keys; 1 writes keys across 256 fixed shards.
+         * Both versions read both layouts, preferring their write layout and falling back only on not-found.
+         * This version does not change the WAL object contents or record offset encoding.
+         */
+        public Builder withVersion(int version) {
+            if (version != 0 && version != 1) {
+                throw new IllegalArgumentException("WAL version must be 0 or 1");
+            }
+            this.version = version;
             return this;
         }
 
@@ -244,13 +326,25 @@ public class ObjectWALConfig {
             return this;
         }
 
+        /** Sets metric ownership for readers and writers; existing callers remain unclassified. */
+        public Builder withSource(S3RequestSource source) {
+            this.source = Objects.requireNonNull(source, "source");
+            return this;
+        }
+
         public Builder withType(String type) {
             this.type = type;
             return this;
         }
 
+        /** Enables caller-controlled flushing; defaults to automatic size and timer batching. */
+        public Builder withManualMode(boolean manualMode) {
+            this.manualMode = manualMode;
+            return this;
+        }
+
         public ObjectWALConfig build() {
-            return new ObjectWALConfig(uri, reservationService, batchInterval, maxBytesInBatch, maxUnflushedBytes, maxInflightUploadCount, readaheadDataSize, clusterId, nodeId, epoch, openMode, bucketId, type);
+            return new ObjectWALConfig(this);
         }
     }
 }

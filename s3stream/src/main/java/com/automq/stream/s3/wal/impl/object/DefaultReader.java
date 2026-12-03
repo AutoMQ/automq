@@ -20,11 +20,15 @@
 package com.automq.stream.s3.wal.impl.object;
 
 import com.automq.stream.s3.exceptions.ObjectNotExistException;
+import com.automq.stream.s3.metrics.operations.S3ReadPurpose;
+import com.automq.stream.s3.metrics.operations.S3ReadPurposeContext;
+import com.automq.stream.s3.metrics.operations.S3RequestSource;
 import com.automq.stream.s3.model.StreamRecordBatch;
 import com.automq.stream.s3.network.ThrottleStrategy;
 import com.automq.stream.s3.operator.ObjectStorage;
 import com.automq.stream.s3.wal.RecordOffset;
 import com.automq.stream.s3.wal.impl.DefaultRecordOffset;
+import com.automq.stream.utils.FutureUtil;
 import com.automq.stream.utils.Time;
 import com.automq.stream.utils.threads.EventLoop;
 import com.automq.stream.utils.threads.EventLoopSafe;
@@ -42,6 +46,8 @@ import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentSkipListMap;
+
+import io.netty.buffer.ByteBuf;
 
 import static com.automq.stream.s3.wal.impl.object.ObjectUtils.DATA_FILE_ALIGN_SIZE;
 import static com.automq.stream.s3.wal.impl.object.ObjectUtils.floorAlignOffset;
@@ -61,6 +67,9 @@ public class DefaultReader {
 
     private final ObjectStorage objectStorage;
     private final String nodePrefix;
+    private final boolean shardedFirst;
+    private final S3RequestSource source;
+    private final ObjectWALReadCache readCache;
     private final Time time;
 
     private final Queue<SingleReadTask> singleReadTasks = new ConcurrentLinkedQueue<>();
@@ -75,16 +84,26 @@ public class DefaultReader {
 
     private final EventLoop eventLoop;
 
-    public DefaultReader(ObjectStorage objectStorage, String clusterId, int nodeId, String type, Time time) {
+    /** Creates a dual-layout reader that prefers the configured write layout and falls back only on not-found. */
+    public DefaultReader(ObjectStorage objectStorage, ObjectWALConfig config, Time time) {
+        this(objectStorage, config, time, null);
+    }
+
+    /** Creates a reader using a provider-owned consumable object cache for finite record reads. */
+    public DefaultReader(ObjectStorage objectStorage, ObjectWALConfig config, Time time, ObjectWALReadCache readCache) {
         this.objectStorage = objectStorage;
-        this.nodePrefix = ObjectUtils.nodePrefix(clusterId, nodeId, type);
+        this.nodePrefix = ObjectUtils.nodePrefix(config.clusterId(), config.nodeId(), config.type());
+        this.shardedFirst = config.version() == 1;
+        this.source = config.source();
+        this.readCache = readCache;
         this.time = time;
-        this.eventLoop = EVENT_LOOPS[Math.abs(nodeId % EVENT_LOOPS.length)];
+        this.eventLoop = EVENT_LOOPS[Math.abs(config.nodeId() % EVENT_LOOPS.length)];
     }
 
     public CompletableFuture<StreamRecordBatch> get(RecordOffset recordOffset) {
         DefaultRecordOffset offset = recordOffset instanceof DefaultRecordOffset ? (DefaultRecordOffset) recordOffset : DefaultRecordOffset.of(recordOffset.buffer());
-        SingleReadTask readTask = new SingleReadTask(offset.epoch(), offset.offset(), offset.size());
+        // Capture before enqueueing; the event loop must not read another caller's thread-local context.
+        SingleReadTask readTask = new SingleReadTask(offset.epoch(), offset.offset(), offset.size(), S3ReadPurposeContext.current());
         singleReadTasks.add(readTask);
         eventLoop.execute(this::doRunSingleGet);
         return readTask.cf;
@@ -107,23 +126,26 @@ public class DefaultReader {
                 break;
             }
             long objectStartObject = floorAlignOffset(readTask.offset);
-            String objectPath = genObjectPathV1(nodePrefix, readTask.epoch, objectStartObject);
             long relativeStartOffset = readTask.offset - objectStartObject + WALObjectHeader.WAL_HEADER_SIZE_V1;
-            objectStorage.rangeRead(
-                new ObjectStorage.ReadOptions().bucket(objectStorage.bucketId()).throttleStrategy(ThrottleStrategy.BYPASS),
-                objectPath,
+            rangeRead(readTask.epoch, objectStartObject,
                 relativeStartOffset,
-                relativeStartOffset + readTask.size
+                relativeStartOffset + readTask.size, readTask.readPurpose
             ).whenCompleteAsync((buf, ex) -> {
                 try {
                     if (ex != null) {
                         readTask.cf.completeExceptionally(ex);
                     } else {
-                        readTask.cf.complete(ObjectUtils.decodeRecordBuf(buf.slice()));
-                        buf.release();
+                        StreamRecordBatch record = ObjectUtils.decodeRecordBuf(buf.slice());
+                        if (!readTask.cf.complete(record)) {
+                            record.release();
+                        }
                     }
                 } catch (Throwable e) {
                     readTask.cf.completeExceptionally(e);
+                } finally {
+                    if (buf != null) {
+                        buf.release();
+                    }
                 }
             }, eventLoop);
         }
@@ -175,13 +197,10 @@ public class DefaultReader {
                     long epochEndOffset = (i == entries.size() - 1) ? Long.MAX_VALUE : entries.get(i + 1).getKey();
                     while (nextGetOffset < epochEndOffset && nextGetOffset < readTask.endOffset.offset()) {
                         long objectStartOffset = floorAlignOffset(nextGetOffset);
-                        String objectPath = genObjectPathV1(nodePrefix, epoch, objectStartOffset);
                         long relativeStartOffset = nextGetOffset - objectStartOffset + WALObjectHeader.WAL_HEADER_SIZE_V1;
                         // read to end
                         long finalNextGetOffset = nextGetOffset;
-                        getCfList.add(objectStorage.rangeRead(
-                            new ObjectStorage.ReadOptions().bucket(objectStorage.bucketId()).throttleStrategy(ThrottleStrategy.BYPASS),
-                            objectPath,
+                        getCfList.add(rangeRead(epoch, objectStartOffset,
                             relativeStartOffset,
                             -1
                         ).thenApply(buf -> {
@@ -255,6 +274,33 @@ public class DefaultReader {
         }
     }
 
+    private CompletableFuture<ByteBuf> rangeRead(long epoch, long objectStartOffset, long start, long end) {
+        return rangeRead(epoch, objectStartOffset, start, end, S3ReadPurpose.OTHER);
+    }
+
+    private CompletableFuture<ByteBuf> rangeRead(long epoch, long objectStartOffset, long start, long end, S3ReadPurpose readPurpose) {
+        String shardedPath = ObjectUtils.genShardedObjectPathV1(nodePrefix, epoch, objectStartOffset,
+            objectStartOffset + DATA_FILE_ALIGN_SIZE);
+        String legacyPath = genObjectPathV1(nodePrefix, epoch, objectStartOffset);
+        String preferredPath = shardedFirst ? shardedPath : legacyPath;
+        String fallbackPath = shardedFirst ? legacyPath : shardedPath;
+        return rangeRead(preferredPath, start, end, readPurpose).exceptionallyCompose(ex -> {
+            if (FutureUtil.cause(ex) instanceof ObjectNotExistException) {
+                return rangeRead(fallbackPath, start, end, readPurpose);
+            }
+            return CompletableFuture.failedFuture(ex);
+        });
+    }
+
+    private CompletableFuture<ByteBuf> rangeRead(String path, long start, long end, S3ReadPurpose readPurpose) {
+        ObjectStorage.ReadOptions options = new ObjectStorage.ReadOptions().bucket(objectStorage.bucketId())
+            .throttleStrategy(ThrottleStrategy.BYPASS).source(source).readPurpose(readPurpose);
+        if (readCache != null && end != ObjectStorage.RANGE_READ_TO_END) {
+            return readCache.read(objectStorage, options, path, start, end);
+        }
+        return objectStorage.rangeRead(options, path, start, end);
+    }
+
     private CompletableFuture<Void> rebuildIndexMap0() {
         return objectStorage.list(nodePrefix).thenAcceptAsync(list -> {
             List<WALObject> objects = ObjectUtils.parse(list);
@@ -276,12 +322,14 @@ public class DefaultReader {
         final long epoch;
         final long offset;
         final int size;
+        final S3ReadPurpose readPurpose;
         final CompletableFuture<StreamRecordBatch> cf;
 
-        public SingleReadTask(long epoch, long offset, int size) {
+        public SingleReadTask(long epoch, long offset, int size, S3ReadPurpose readPurpose) {
             this.epoch = epoch;
             this.offset = offset;
             this.size = size;
+            this.readPurpose = readPurpose;
             this.cf = new CompletableFuture<>();
         }
     }

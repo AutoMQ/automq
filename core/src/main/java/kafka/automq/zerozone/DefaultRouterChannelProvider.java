@@ -24,14 +24,17 @@ import org.apache.kafka.controller.stream.RouterChannelEpoch;
 import org.apache.kafka.image.MetadataDelta;
 import org.apache.kafka.image.MetadataImage;
 
+import com.automq.stream.s3.metrics.operations.S3RequestSource;
 import com.automq.stream.s3.network.GlobalNetworkBandwidthLimiters;
 import com.automq.stream.s3.operator.BucketURI;
 import com.automq.stream.s3.operator.ObjectStorage;
 import com.automq.stream.s3.operator.ObjectStorageFactory;
 import com.automq.stream.s3.wal.OpenMode;
 import com.automq.stream.s3.wal.impl.object.ObjectWALConfig;
+import com.automq.stream.s3.wal.impl.object.ObjectWALReadCache;
 import com.automq.stream.s3.wal.impl.object.ObjectWALService;
 import com.automq.stream.utils.FutureUtil;
+import com.automq.stream.utils.Systems;
 import com.automq.stream.utils.Time;
 
 import org.slf4j.Logger;
@@ -50,22 +53,27 @@ public class DefaultRouterChannelProvider implements RouterChannelProvider {
     public static final String WAL_TYPE = "rc";
     private final int nodeId;
     private final long nodeEpoch;
-    private final short channelId;
-    private final BucketURI bucketURI;
+    private final List<BucketURI> buckets;
     private volatile RouterChannel routerChannel;
-    private ObjectStorage objectStorage;
+    private final Map<Short, ObjectStorage> objectStorages = new ConcurrentHashMap<>();
     private final Map<Integer, RouterChannel> routerChannels = new ConcurrentHashMap<>();
     private final String clusterId;
+    private final ObjectWALReadCache readCache;
 
     private final List<EpochListener> epochListeners = new CopyOnWriteArrayList<>();
     private volatile RouterChannelEpoch epoch = new RouterChannelEpoch(-3L, -2L, 0, 0);
 
-    public DefaultRouterChannelProvider(int nodeId, long nodeEpoch, BucketURI bucketURI, String clusterId) {
+    /**
+     * Creates a provider whose local writer and remote readers share per-bucket storage clients.
+     * The startup-only readerCacheEnabled flag controls whole-object caching for all readers.
+     * Bucket IDs must remain stable while offsets referencing them are retained.
+     */
+    public DefaultRouterChannelProvider(int nodeId, long nodeEpoch, List<BucketURI> buckets, String clusterId, boolean readerCacheEnabled) {
         this.nodeId = nodeId;
         this.nodeEpoch = nodeEpoch;
-        this.bucketURI = bucketURI;
-        this.channelId = bucketURI.bucketId();
+        this.buckets = List.copyOf(buckets);
         this.clusterId = clusterId;
+        this.readCache = readerCacheEnabled ? new ObjectWALReadCache(Systems.HEAP_MEMORY_SIZE) : null;
     }
 
     @Override
@@ -75,15 +83,7 @@ public class DefaultRouterChannelProvider implements RouterChannelProvider {
         }
         synchronized (this) {
             if (routerChannel == null) {
-                ObjectWALConfig config = ObjectWALConfig.builder()
-                    .withClusterId(clusterId)
-                    .withNodeId(nodeId)
-                    .withEpoch(nodeEpoch)
-                    .withOpenMode(OpenMode.READ_WRITE)
-                    .withType(WAL_TYPE)
-                    .build();
-                ObjectWALService wal = new ObjectWALService(Time.SYSTEM, objectStorage(), config);
-                RouterChannel routerChannel = new ObjectRouterChannel(this.nodeId, channelId, wal);
+                RouterChannel routerChannel = newChannel(nodeId, false);
                 routerChannel.nextEpoch(epoch.getCurrent());
                 routerChannel.trim(epoch.getCommitted());
                 this.routerChannel = routerChannel;
@@ -97,10 +97,34 @@ public class DefaultRouterChannelProvider implements RouterChannelProvider {
         if (nodeId == node) {
             return channel();
         }
-        return routerChannels.computeIfAbsent(node, nodeId -> {
-            ObjectWALConfig config = ObjectWALConfig.builder().withClusterId(clusterId).withNodeId(node).withOpenMode(OpenMode.READ_ONLY).withType(WAL_TYPE).build();
-            ObjectWALService wal = new ObjectWALService(Time.SYSTEM, objectStorage(), config);
-            return new ObjectRouterChannel(nodeId, channelId, wal);
+        return routerChannels.computeIfAbsent(node, id -> newChannel(id, true));
+    }
+
+    private RouterChannel newChannel(int ownerNodeId, boolean readOnly) {
+        return new MultiBucketsRouterChannel(ownerNodeId, buckets, readOnly, (bucket, bucketReadOnly) -> {
+            ObjectWALConfig.Builder builder = ObjectWALConfig.builder()
+                .withURI(bucket.toIdURI())
+                .withClusterId(clusterId)
+                .withNodeId(ownerNodeId)
+                .withBucketId(bucket.bucketId())
+                .withOpenMode(bucketReadOnly ? OpenMode.READ_ONLY : OpenMode.READ_WRITE)
+                .withType(WAL_TYPE)
+                .withSource(S3RequestSource.ROUTER_WAL)
+                .withManualMode(true)
+                .withOrder(false);
+            if (!bucketReadOnly) {
+                builder.withEpoch(nodeEpoch);
+            }
+            ObjectWALConfig config = builder.build();
+            ObjectStorage storage = objectStorage(bucket);
+            ObjectWALService wal = new ObjectWALService(Time.SYSTEM, storage, config, false, readCache);
+            try {
+                wal.start();
+                return wal;
+            } catch (Throwable error) {
+                wal.shutdownGracefully();
+                throw new RuntimeException("Failed to start router channel WAL", error);
+            }
         });
     }
 
@@ -116,8 +140,14 @@ public class DefaultRouterChannelProvider implements RouterChannelProvider {
 
     @Override
     public void close() {
-        FutureUtil.suppress(() -> routerChannel.close().get(), LOGGER);
+        if (readCache != null) {
+            readCache.close();
+        }
+        if (routerChannel != null) {
+            FutureUtil.suppress(() -> routerChannel.close().get(), LOGGER);
+        }
         routerChannels.forEach((nodeId, channel) -> FutureUtil.suppress(() -> channel.close().get(), LOGGER));
+        objectStorages.values().forEach(storage -> FutureUtil.suppress(storage::close, LOGGER));
     }
 
     @Override
@@ -151,14 +181,11 @@ public class DefaultRouterChannelProvider implements RouterChannelProvider {
         }
     }
 
-    synchronized ObjectStorage objectStorage() {
-        if (objectStorage == null) {
-            this.objectStorage = ObjectStorageFactory.instance().builder(bucketURI)
-                .readWriteIsolate(true)
-                .inboundLimiter(GlobalNetworkBandwidthLimiters.instance().inbound())
-                .outboundLimiter(GlobalNetworkBandwidthLimiters.instance().outbound())
-                .build();
-        }
-        return objectStorage;
+    synchronized ObjectStorage objectStorage(BucketURI bucket) {
+        return objectStorages.computeIfAbsent(bucket.bucketId(), id -> ObjectStorageFactory.instance().builder(bucket)
+            .readWriteIsolate(true)
+            .inboundLimiter(GlobalNetworkBandwidthLimiters.instance().inbound())
+            .outboundLimiter(GlobalNetworkBandwidthLimiters.instance().outbound())
+            .build());
     }
 }

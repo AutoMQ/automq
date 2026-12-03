@@ -63,15 +63,25 @@ public class AutoMQConfig {
 
     public static final String S3_DATA_BUCKETS_CONFIG = "s3.data.buckets";
     public static final String S3_DATA_BUCKETS_DOC = "The data buckets url with format 0@s3://$bucket?region=$region. \n" +
-        "the full url format for s3 is 0@s3://$bucket?region=$region[&endpoint=$endpoint][&pathStyle=$enablePathStyle][&authType=$authType][&accessKey=$accessKey][&secretKey=$secretKey][&checksumAlgorithm=$checksumAlgorithm]" +
+        "the full url format for s3 is 0@s3://$bucket?region=$region[&endpoint=$endpoint][&pathStyle=$enablePathStyle][&authType=$authType][&accessKey=$accessKey][&secretKey=$secretKey][&checksumAlgorithm=$checksumAlgorithm][&serverSideEncryption=$serverSideEncryption]" +
         "- pathStyle: true|false. The object storage access path style. When using MinIO, it should be set to true.\n" +
-        "- authType: instance|static. When set to instance, it will use instance profile to auth. When set to static, it will get accessKey and secretKey from the url or from system environment KAFKA_S3_ACCESS_KEY/KAFKA_S3_SECRET_KEY.";
+        "- authType: instance|static. When set to instance, it will use instance profile to auth. When set to static, it will get accessKey and secretKey from the url or from system environment KAFKA_S3_ACCESS_KEY/KAFKA_S3_SECRET_KEY.\n" +
+        "- serverSideEncryption: AES256|aws:kms|aws:kms:dsse. Optional S3 server-side encryption sent on object writes, copies, and multipart uploads. When unset, the bucket default encryption applies.";
 
     public static final String S3_OPS_BUCKETS_CONFIG = "s3.ops.buckets";
     public static final String S3_OPS_BUCKETS_DOC = "With the same format as s3.data.buckets";
 
     public static final String S3_WAL_PATH_CONFIG = "s3.wal.path";
-    public static final String S3_WAL_PATH_DOC = "The WAL path for AutoMQ, The format is '0@s3://$bucket?region=$region[&batchInterval=250][&maxBytesInBatch=8388608]'";
+    private static final String WAL_VERSION_DOC = " The object WAL URI option version selects the key layout:"
+        + " version=0 (default) writes legacy keys; version=1 writes keys across 256 fixed shards to distribute S3 requests."
+        + " Both versions read both layouts, preferring the configured layout and falling back only on object-not-found."
+        + " To upgrade, first upgrade all nodes to a release that reads both layouts, leaving version=0."
+        + " Then set version=1 on the WAL bucket URIs and roll out the configuration with broker restarts."
+        + " Mixed versions are supported during this configuration rollout; completing the software upgrade first is the operator's responsibility."
+        + " After any version=1 objects have been written, binary rollback must stay on a release that reads both layouts;"
+        + " setting version=0 only changes new writes. Existing objects are removed by normal trimming.";
+    public static final String S3_WAL_PATH_DOC = "The WAL path for AutoMQ, The format is '0@s3://$bucket?region=$region[&batchInterval=250][&maxBytesInBatch=8388608][&version=0]'."
+        + WAL_VERSION_DOC;
 
     public static final String S3_WAL_CACHE_SIZE_CONFIG = "s3.wal.cache.size";
     public static final String S3_WAL_CACHE_SIZE_DOC = "The WAL (Write-Ahead Log) cache is a FIFO (First In, First Out) queue that contains data that has not yet been uploaded to object storage, as well as data that has been uploaded but not yet evicted from the cache." +
@@ -218,10 +228,27 @@ public class AutoMQConfig {
     public static final String TABLE_TOPIC_SCHEMA_REGISTRY_URL_CONFIG = "automq.table.topic.schema.registry.url";
     private static final String TABLE_TOPIC_SCHEMA_REGISTRY_URL_DOC = "The schema registry url for table topic";
     public static final String TABLE_TOPIC_SCHEMA_REGISTRY_CONFIG_PREFIX = "automq.table.topic.schema.registry.config.";
+    public static final String TABLE_TOPIC_PRODUCER_MAX_REQUEST_SIZE_CONFIG = "automq.table.topic.producer.max.request.size";
+    private static final int TABLE_TOPIC_PRODUCER_MAX_REQUEST_SIZE_DEFAULT = 20 * 1024 * 1024;
+    private static final String TABLE_TOPIC_PRODUCER_MAX_REQUEST_SIZE_DOC =
+        "The internal Table Topic producer's maximum request size in bytes. Changes require a broker restart. "
+            + "The internal topics' max.message.bytes setting applies independently.";
 
     public static final String ZONE_ROUTER_CHANNELS_CONFIG = "automq.zonerouter.channels";
-    public static final String ZONE_ROUTER_CHANNELS_DOC = "The channels to use for cross zone router. Currently it only support object storage channel."
-        + " The format is '0@s3://$bucket?region=$region[&batchInterval=250][&maxBytesInBatch=8388608]'";
+    public static final String ZONE_ROUTER_CHANNELS_DOC = "The object storage buckets used by the cross zone router. Separate multiple bucket URIs with commas and use unique, stable bucket IDs."
+        + " The format is '0@s3://$bucket?region=$region[&batchInterval=250][&maxBytesInBatch=8388608][&mode=rw][&version=0]'."
+        + " Use mode=r to keep a bucket readable without sending new writes to it. All buckets with mode=rw participate in writes. The first bucket sets maxBytesInBatch and batchInterval (milliseconds) for router batching."
+        + " The mode option controls bucket write eligibility independently of the WAL layout version."
+        + WAL_VERSION_DOC;
+    public static final String ZONE_ROUTER_READER_CACHE_ENABLED_CONFIG = "automq.zonerouter.reader.cache.enabled";
+    public static final String ZONE_ROUTER_READER_CACHE_ENABLED_DOC = "Whether RouterWAL readers cache whole objects across produce and replay reads. "
+        + "When disabled, readers use uncached range reads. Changes require a broker restart.";
+    public static final String ZONE_ROUTER_REMOTE_IDLE_LINGER_US_CONFIG = "automq.zonerouter.remote.idle.linger.us";
+    public static final int ZONE_ROUTER_REMOTE_IDLE_LINGER_US_DEFAULT = 1000;
+    public static final String ZONE_ROUTER_REMOTE_IDLE_LINGER_US_DOC = "Fallback idle linger in microseconds for remote router request batches. A flush notification may send a batch earlier. Changes require a broker restart.";
+    public static final String ZONE_ROUTER_REMOTE_MAX_LINGER_US_CONFIG = "automq.zonerouter.remote.max.linger.us";
+    public static final int ZONE_ROUTER_REMOTE_MAX_LINGER_US_DEFAULT = 30000;
+    public static final String ZONE_ROUTER_REMOTE_MAX_LINGER_US_DOC = "Fallback maximum linger in microseconds for remote router request batches. A flush notification may send a batch earlier. Changes require a broker restart.";
     public static final String ZONE_ROUTER_LOCAL_WRITE_MODE_CONFIG = "automq.zonerouter.local.write.mode";
     public static final String ZONE_ROUTER_LOCAL_WRITE_MODE_DOC = "The persistence path for ZeroZone writes whose target Partition is on the current Broker. "
         + "In router_channel mode, local records are written to RouterChannel before the Partition stores a LinkRecord. "
@@ -327,6 +354,11 @@ public class AutoMQConfig {
             .define(AutoMQConfig.RETRY_STORM_BACKOFF_MAX_DELAY_MS_CONFIG, LONG, AutoMQConfig.RETRY_STORM_BACKOFF_MAX_DELAY_MS_DEFAULT, between(0, AutoMQConfig.RETRY_STORM_BACKOFF_MAX_DELAY_MS_MAX), MEDIUM, AutoMQConfig.RETRY_STORM_BACKOFF_MAX_DELAY_MS_DOC)
             .define(AutoMQConfig.KAFKA_GO_METADATA_COMPATIBILITY_ENABLED_CONFIG, BOOLEAN, AutoMQConfig.KAFKA_GO_METADATA_COMPATIBILITY_ENABLED_DEFAULT, MEDIUM, AutoMQConfig.KAFKA_GO_METADATA_COMPATIBILITY_ENABLED_DOC)
             .define(AutoMQConfig.ZONE_ROUTER_CHANNELS_CONFIG, ConfigDef.Type.STRING, null, ConfigDef.Importance.HIGH, AutoMQConfig.ZONE_ROUTER_CHANNELS_DOC)
+            .define(AutoMQConfig.ZONE_ROUTER_READER_CACHE_ENABLED_CONFIG, BOOLEAN, false, MEDIUM, AutoMQConfig.ZONE_ROUTER_READER_CACHE_ENABLED_DOC)
+            .define(AutoMQConfig.ZONE_ROUTER_REMOTE_IDLE_LINGER_US_CONFIG, INT, AutoMQConfig.ZONE_ROUTER_REMOTE_IDLE_LINGER_US_DEFAULT,
+                atLeast(1), MEDIUM, AutoMQConfig.ZONE_ROUTER_REMOTE_IDLE_LINGER_US_DOC)
+            .define(AutoMQConfig.ZONE_ROUTER_REMOTE_MAX_LINGER_US_CONFIG, INT, AutoMQConfig.ZONE_ROUTER_REMOTE_MAX_LINGER_US_DEFAULT,
+                atLeast(1), MEDIUM, AutoMQConfig.ZONE_ROUTER_REMOTE_MAX_LINGER_US_DOC)
             .define(AutoMQConfig.ZONE_ROUTER_LOCAL_WRITE_MODE_CONFIG, STRING, LocalWriteMode.ROUTER_CHANNEL.configName(),
                 ConfigDef.CaseInsensitiveValidString.in(LocalWriteMode.configNames()), MEDIUM, AutoMQConfig.ZONE_ROUTER_LOCAL_WRITE_MODE_DOC)
             // Deprecated config start
@@ -346,7 +378,9 @@ public class AutoMQConfig {
             .define(AutoMQConfig.S3_TELEMETRY_EXPORTER_OTLP_COMPRESSION_ENABLE_CONFIG, BOOLEAN, false, MEDIUM, AutoMQConfig.S3_TELEMETRY_EXPORTER_OTLP_COMPRESSION_ENABLE_DOC)
             .define(AutoMQConfig.S3_METRICS_EXPORTER_PROM_HOST_CONFIG, STRING, "localhost", MEDIUM, AutoMQConfig.S3_METRICS_EXPORTER_PROM_HOST_DOC)
             .define(AutoMQConfig.S3_METRICS_EXPORTER_PROM_PORT_CONFIG, INT, 9090, MEDIUM, AutoMQConfig.S3_METRICS_EXPORTER_PROM_PORT_DOC)
-            .define(AutoMQConfig.TABLE_TOPIC_SCHEMA_REGISTRY_URL_CONFIG, STRING, null, MEDIUM, AutoMQConfig.TABLE_TOPIC_SCHEMA_REGISTRY_URL_DOC);
+            .define(AutoMQConfig.TABLE_TOPIC_SCHEMA_REGISTRY_URL_CONFIG, STRING, null, MEDIUM, AutoMQConfig.TABLE_TOPIC_SCHEMA_REGISTRY_URL_DOC)
+            .define(TABLE_TOPIC_PRODUCER_MAX_REQUEST_SIZE_CONFIG, INT, TABLE_TOPIC_PRODUCER_MAX_REQUEST_SIZE_DEFAULT,
+                atLeast(1), MEDIUM, TABLE_TOPIC_PRODUCER_MAX_REQUEST_SIZE_DOC);
     }
 
     private final long nodeEpoch = System.currentTimeMillis();
@@ -358,6 +392,7 @@ public class AutoMQConfig {
     @SuppressWarnings("OptionalUsedAsFieldOrParameterType")
     private Optional<List<BucketURI>> zoneRouterChannels;
     private LocalWriteMode zoneRouterLocalWriteMode;
+    private boolean zoneRouterReaderCacheEnabled;
 
     public AutoMQConfig setup(KafkaConfig config) {
         dataBuckets = genDataBuckets(config);
@@ -366,6 +401,7 @@ public class AutoMQConfig {
         metricsExporterURI = genMetricsExporterURI(config);
         baseLabels = parseBaseLabels(config);
         zoneRouterChannels = genZoneRouterChannels(config);
+        zoneRouterReaderCacheEnabled = config.getBoolean(ZONE_ROUTER_READER_CACHE_ENABLED_CONFIG);
         zoneRouterLocalWriteMode = LocalWriteMode.fromName(config.getString(ZONE_ROUTER_LOCAL_WRITE_MODE_CONFIG));
         return this;
     }
@@ -403,6 +439,13 @@ public class AutoMQConfig {
      */
     public LocalWriteMode zoneRouterLocalWriteMode() {
         return zoneRouterLocalWriteMode;
+    }
+
+    /**
+     * Returns whether RouterWAL readers share a whole-object cache, fixed at broker startup.
+     */
+    public boolean zoneRouterReaderCacheEnabled() {
+        return zoneRouterReaderCacheEnabled;
     }
 
     private static List<BucketURI> genDataBuckets(KafkaConfig config) {

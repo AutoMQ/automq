@@ -101,8 +101,8 @@ versions += [
   grgit: "4.1.1",
   httpclient: "4.5.14",
   // AutoMQ inject start
-  jackson: "2.21.5",
-  // jackson-annotations uses a short version instead of the full Jackson version
+  jackson: "2.21.8",
+  // jackson-annotations uses the minor version, as specified by the Jackson BOM.
   jacksonAnnotationsVersion: "2.21",
   // AutoMQ inject end
   jacoco: "0.8.10",
@@ -194,7 +194,7 @@ versions += [
   opentelemetrySDK: "1.40.0",
   opentelemetrySDKAlpha: "1.40.0-alpha",
   opentelemetryInstrument: "2.6.0-alpha",
-  awsSdk:"2.29.26",
+  awsSdk:"2.57.1",
   bucket4j:"8.10.1",
   jna:"5.2.0",
   guava:"32.0.1-jre",
