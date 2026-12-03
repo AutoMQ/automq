@@ -1501,9 +1501,10 @@ class ElasticReplicaManager(
     callback: (RequestLocal, T) => Unit,
   ): (RequestLocal, T) => Unit = {
     val writeContext = ZeroZoneThreadLocalContext.writeContext().detach()
-    (requestLocal, args) => {
+    val appendEventLoop = writeContext.appendEventLoop()
+
+    def completeVerification(requestLocal: RequestLocal, args: T): Unit = {
       try {
-        // The thread switch, so we need to attach the write context to the current thread.
         ZeroZoneThreadLocalContext.attach(writeContext)
         callback(requestLocal, args)
       } catch {
@@ -1537,6 +1538,19 @@ class ElasticReplicaManager(
               })
 
         }
+      }
+    }
+
+    (requestLocal, args) => {
+      if (appendEventLoop == null || (Thread.currentThread() eq appendEventLoop)) {
+        completeVerification(requestLocal, args)
+      } else {
+        // RouterInV2's buffers belong to its append event loop. Move the append and the queue
+        // advancement together so the next request cannot start verification before the append.
+        appendEventLoop.execute(() => {
+          try completeVerification(requestLocal, args)
+          finally tryCompleteActions()
+        })
       }
     }
   }

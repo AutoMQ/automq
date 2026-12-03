@@ -19,6 +19,8 @@
 
 package kafka.automq.zerozone;
 
+import com.automq.stream.utils.threads.EventLoop;
+
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -36,8 +38,9 @@ public class ZeroZoneThreadLocalContext {
         return WRITE_CONTEXT.get();
     }
 
-    static void newWriteContext(ChannelOffset channelOffset, AtomicReference<CompletableFuture<?>> appendFuture) {
-        WRITE_CONTEXT.set(new WriteContext(channelOffset, appendFuture));
+    static void newWriteContext(ChannelOffset channelOffset, AtomicReference<CompletableFuture<?>> appendFuture,
+        EventLoop appendEventLoop) {
+        WRITE_CONTEXT.set(new WriteContext(channelOffset, appendFuture, appendEventLoop));
     }
 
     public static void attach(WriteContext writeContext) {
@@ -48,14 +51,17 @@ public class ZeroZoneThreadLocalContext {
     public static class WriteContext {
         private final ChannelOffset channelOffset;
         private final AtomicReference<CompletableFuture<?>> appendFuture;
+        private final EventLoop appendEventLoop;
 
         private WriteContext() {
-            this(null, null);
+            this(null, null, null);
         }
 
-        private WriteContext(ChannelOffset channelOffset, AtomicReference<CompletableFuture<?>> appendFuture) {
+        private WriteContext(ChannelOffset channelOffset, AtomicReference<CompletableFuture<?>> appendFuture,
+            EventLoop appendEventLoop) {
             this.channelOffset = channelOffset;
             this.appendFuture = appendFuture;
+            this.appendEventLoop = appendEventLoop;
         }
 
         /** Registers the exact storage append on this context, including after it has been detached. */
@@ -67,6 +73,11 @@ public class ZeroZoneThreadLocalContext {
 
         public ChannelOffset channelOffset() {
             return channelOffset;
+        }
+
+        /** Returns the RouterInV2 append event loop that owns the request's buffers, if present. */
+        public EventLoop appendEventLoop() {
+            return appendEventLoop;
         }
 
         /** Consumes the current thread's context; the returned object remains usable by its owner. */
