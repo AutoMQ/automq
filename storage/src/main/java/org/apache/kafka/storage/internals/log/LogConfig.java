@@ -374,6 +374,9 @@ public class LogConfig extends AbstractConfig {
                 .define(TopicConfig.KAFKA_LINKS_ID_CONFIG, STRING, null, null, MEDIUM, TopicConfig.KAFKA_LINKS_ID_DOC)
                 .define(TopicConfig.KAFKA_LINKS_TOPIC_START_TIME_CONFIG, LONG, ListOffsetsRequest.LATEST_TIMESTAMP, null, MEDIUM, TopicConfig.KAFKA_LINKS_TOPIC_START_TIME_DOC)
                 .define(TopicConfig.KAFKA_LINKS_TOPIC_STATE_CONFIG, STRING, null, null, MEDIUM, TopicConfig.KAFKA_LINKS_TOPIC_STATE_DOC)
+                .define(TopicConfig.KAFKA_LINKS_FIXED_LATEST_CONFIG, BOOLEAN, false, MEDIUM, "Whether the link start timestamp was fixed at mirror creation.")
+                .define(TopicConfig.KAFKA_LINKS_FIRST_EXPANDED_PARTITION_CONFIG, INT, -1, atLeast(-1), MEDIUM, "The first partition added by a mirror expansion.")
+                .define(TopicConfig.KAFKA_LINKS_LAST_EXPANSION_START_CONFIG, INT, -1, atLeast(-1), MEDIUM, "The first partition added by the latest mirror expansion.")
                 // AutoMQ inject end
                 .define(TopicConfig.REMOTE_LOG_COPY_DISABLE_CONFIG, BOOLEAN, false, MEDIUM, TopicConfig.REMOTE_LOG_COPY_DISABLE_DOC)
                 .define(TopicConfig.REMOTE_LOG_DELETE_ON_DISABLE_CONFIG, BOOLEAN, false, MEDIUM, TopicConfig.REMOTE_LOG_DELETE_ON_DISABLE_DOC);
@@ -443,6 +446,8 @@ public class LogConfig extends AbstractConfig {
     public final String kafkaLinksId;
     public final long kafkaLinksTopicStartTime;
     public final String kafkaLinksTopicState;
+    public final boolean kafkaLinksFixedLatest;
+    public final int kafkaLinksFirstExpandedPartition;
 
     public final boolean tableTopicExpireSnapshotEnabled;
     public final int tableTopicExpireSnapshotOlderThanHours;
@@ -517,6 +522,8 @@ public class LogConfig extends AbstractConfig {
         this.kafkaLinksId = getString(TopicConfig.KAFKA_LINKS_ID_CONFIG);
         this.kafkaLinksTopicStartTime = getLong(TopicConfig.KAFKA_LINKS_TOPIC_START_TIME_CONFIG);
         this.kafkaLinksTopicState = getString(TopicConfig.KAFKA_LINKS_TOPIC_STATE_CONFIG);
+        this.kafkaLinksFixedLatest = getBoolean(TopicConfig.KAFKA_LINKS_FIXED_LATEST_CONFIG);
+        this.kafkaLinksFirstExpandedPartition = getInt(TopicConfig.KAFKA_LINKS_FIRST_EXPANDED_PARTITION_CONFIG);
 
         this.tableTopicExpireSnapshotEnabled = getBoolean(TopicConfig.AUTOMQ_TABLE_TOPIC_EXPIRE_SNAPSHOT_ENABLED_CONFIG);
         this.tableTopicExpireSnapshotOlderThanHours = getInt(TopicConfig.AUTOMQ_TABLE_TOPIC_EXPIRE_SNAPSHOT_OLDER_THAN_HOURS_CONFIG);

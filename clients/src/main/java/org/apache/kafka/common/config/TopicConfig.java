@@ -345,6 +345,9 @@ public class TopicConfig {
     public static final String KAFKA_LINKS_TOPIC_START_TIME_DOC = "The offset to start replicate from. Valid values: -1 (latest), -2 (earliest), positive value (timestamp)";
     public static final String KAFKA_LINKS_TOPIC_STATE_CONFIG = "automq.kafka.links.topic.state";
     public static final String KAFKA_LINKS_TOPIC_STATE_DOC = "The state of the topic that's in linking";
+    public static final String KAFKA_LINKS_FIXED_LATEST_CONFIG = "automq.kafka.links.topic.fixed.latest";
+    public static final String KAFKA_LINKS_FIRST_EXPANDED_PARTITION_CONFIG = "automq.kafka.links.topic.first.expanded.partition";
+    public static final String KAFKA_LINKS_LAST_EXPANSION_START_CONFIG = "automq.kafka.links.topic.last.expansion.start";
     // AutoMQ inject end
 
 }

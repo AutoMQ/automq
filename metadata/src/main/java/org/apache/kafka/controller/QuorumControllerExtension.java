@@ -17,15 +17,23 @@
 
 package org.apache.kafka.controller;
 
+import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.message.BrokerHeartbeatRequestData;
+import org.apache.kafka.common.message.CreatePartitionsRequestData.CreatePartitionsTopic;
+import org.apache.kafka.common.message.CreatePartitionsResponseData.CreatePartitionsTopicResult;
+import org.apache.kafka.common.message.CreateTopicsRequestData;
 import org.apache.kafka.common.metadata.MetadataRecordType;
 import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.kafka.common.protocol.ApiMessage;
 import org.apache.kafka.common.requests.AbstractResponse;
+import org.apache.kafka.common.requests.ApiError;
 import org.apache.kafka.controller.QuorumController.ControllerWriteOperation;
 import org.apache.kafka.metadata.BrokerHeartbeatReply;
 import org.apache.kafka.raft.OffsetAndEpoch;
+import org.apache.kafka.server.common.ApiMessageAndVersion;
 
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
@@ -75,6 +83,40 @@ public interface QuorumControllerExtension {
     interface WriteEventAppender {
         <T> CompletableFuture<T> appendWriteEvent(String name, OptionalLong deadlineNs,
                 ControllerWriteOperation<T> op);
+    }
+
+    record PartitionCreationState(Uuid topicId, int partitionCount, Map<String, String> configs) {
+    }
+
+    interface PartitionCreation {
+        <T> CompletableFuture<T> read(Supplier<T> read);
+
+        PartitionCreationState state(String topic);
+
+        int leaderEpoch(Uuid topicId, int partition);
+
+        CompletableFuture<List<CreatePartitionsTopicResult>> write(List<CreatePartitionsTopic> topics,
+            PartitionCreationPolicy policy);
+    }
+
+    interface PartitionCreationPolicy {
+        PartitionCreationPolicy NOOP = (topic, state) -> ApiError.NONE;
+
+        ApiError validate(CreatePartitionsTopic topic, PartitionCreationState state);
+
+        default List<ApiMessageAndVersion> records(CreatePartitionsTopic topic, PartitionCreationState state) {
+            return List.of();
+        }
+    }
+
+    default CreateTopicsRequestData prepareCreateTopics(CreateTopicsRequestData request, long nowMs) {
+        return request;
+    }
+
+    default CompletableFuture<List<CreatePartitionsTopicResult>> createPartitions(
+        ControllerRequestContext context, List<CreatePartitionsTopic> topics, boolean validateOnly,
+        PartitionCreation operation) {
+        return operation.write(topics, PartitionCreationPolicy.NOOP);
     }
 
     Optional<ControllerResult<BrokerHeartbeatReply>> maybeHandleBlockedBroker(

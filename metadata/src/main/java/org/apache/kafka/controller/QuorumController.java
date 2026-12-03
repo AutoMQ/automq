@@ -2372,7 +2372,9 @@ public final class QuorumController implements Controller {
             return CompletableFuture.completedFuture(new CreateTopicsResponseData());
         }
         return appendWriteEvent("createTopics", context.deadlineNs(),
-            () -> replicationControl.createTopics(context, request, describable));
+            // AutoMQ inject start
+            () -> replicationControl.createTopics(context, extension.prepareCreateTopics(request, time.milliseconds()), describable));
+            // AutoMQ inject end
     }
 
     @Override
@@ -2665,17 +2667,39 @@ public final class QuorumController implements Controller {
             return CompletableFuture.completedFuture(Collections.emptyList());
         }
 
-        return appendWriteEvent("createPartitions", context.deadlineNs(), () -> {
-            final ControllerResult<List<CreatePartitionsTopicResult>> result =
-                    replicationControl.createPartitions(context, topics);
-            if (validateOnly) {
-                log.debug("Validate-only CreatePartitions result(s): {}", result.response());
-                return result.withoutRecords();
-            } else {
-                log.debug("CreatePartitions result(s): {}", result.response());
-                return result;
+        // AutoMQ inject start
+        return extension.createPartitions(context, topics, validateOnly, new QuorumControllerExtension.PartitionCreation() {
+            @Override
+            public <T> CompletableFuture<T> read(Supplier<T> callback) {
+                return appendReadEvent("prepareCreatePartitions", context.deadlineNs(), callback);
+            }
+
+            @Override
+            public QuorumControllerExtension.PartitionCreationState state(String topic) {
+                return replicationControl.partitionCreationState(topic);
+            }
+
+            @Override
+            public int leaderEpoch(Uuid topicId, int partition) {
+                var topic = replicationControl.getTopic(topicId);
+                var registration = topic == null ? null : topic.partition(partition);
+                return registration == null || registration.leader < 0 ? -1 : registration.leaderEpoch;
+            }
+
+            @Override
+            public CompletableFuture<List<CreatePartitionsTopicResult>> write(List<CreatePartitionsTopic> requested,
+                QuorumControllerExtension.PartitionCreationPolicy policy) {
+                if (requested.isEmpty()) {
+                    return CompletableFuture.completedFuture(List.of());
+                }
+                return appendWriteEvent("createPartitions", context.deadlineNs(), () -> {
+                    var result = replicationControl.createPartitions(context, requested, policy);
+                    log.debug("CreatePartitions result(s), validateOnly={}: {}", validateOnly, result.response());
+                    return validateOnly ? result.withoutRecords() : result;
+                });
             }
         });
+        // AutoMQ inject end
     }
 
     @Override

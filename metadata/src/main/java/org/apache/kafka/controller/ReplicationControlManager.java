@@ -2012,6 +2012,21 @@ public class ReplicationControlManager {
         ControllerRequestContext context,
         List<CreatePartitionsTopic> topics
     ) {
+        return createPartitions(context, topics, QuorumControllerExtension.PartitionCreationPolicy.NOOP);
+    }
+
+    // AutoMQ inject start
+    QuorumControllerExtension.PartitionCreationState partitionCreationState(String topicName) {
+        TopicControlInfo topic = topic(topicName);
+        return topic == null ? null : new QuorumControllerExtension.PartitionCreationState(topic.id, topic.parts.size(),
+            configurationControl.getConfigs(new ConfigResource(TOPIC, topicName)));
+    }
+
+    ControllerResult<List<CreatePartitionsTopicResult>> createPartitions(
+        ControllerRequestContext context,
+        List<CreatePartitionsTopic> topics,
+        QuorumControllerExtension.PartitionCreationPolicy policy
+    ) {
         List<ApiMessageAndVersion> records = BoundedList.newArrayBacked(MAX_RECORDS_PER_USER_OP);
         List<CreatePartitionsTopicResult> results = BoundedList.newArrayBacked(MAX_RECORDS_PER_USER_OP);
 
@@ -2025,7 +2040,17 @@ public class ReplicationControlManager {
         for (CreatePartitionsTopic topic : topics) {
             ApiError apiError = ApiError.NONE;
             try {
-                createPartitions(context, topic, records);
+                if (policy == QuorumControllerExtension.PartitionCreationPolicy.NOOP) {
+                    createPartitions(context, topic, records);
+                } else {
+                    var state = partitionCreationState(topic.name());
+                    apiError = policy.validate(topic, state);
+                    if (!apiError.isFailure()) {
+                        var extraRecords = policy.records(topic, state);
+                        createPartitions(context, topic, records);
+                        records.addAll(extraRecords);
+                    }
+                }
             } catch (ApiException e) {
                 apiError = ApiError.fromThrowable(e);
             } catch (Exception e) {
@@ -2039,6 +2064,7 @@ public class ReplicationControlManager {
         }
         return ControllerResult.atomicOf(records, results);
     }
+    // AutoMQ inject end
 
     void createPartitions(ControllerRequestContext context,
                           CreatePartitionsTopic topic,

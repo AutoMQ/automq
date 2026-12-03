@@ -45,6 +45,10 @@ public class ObjectUtils {
         return namespace + "/" + topic + "/";
     }
 
+    public static String genLinkingExpansionKvPrefix(String topicId) {
+        return "__automq_linking_expansion/" + topicId + "/";
+    }
+
     public static String genIndexKey(int version, long nodeId) {
         if (namespace.isEmpty()) {
             throw new IllegalStateException("NAMESPACE is not set");

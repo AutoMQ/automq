@@ -117,8 +117,9 @@ public class TopicDeletionManager {
             List<ApiMessageAndVersion> records = new ArrayList<>();
             List<String> metaStreamKvList = new ArrayList<>();
             String metaStreamKvPrefix = ObjectUtils.genMetaStreamKvPrefix(topicId);
+            String linkingExpansionKvPrefix = ObjectUtils.genLinkingExpansionKvPrefix(topicId);
             kvControlManager.namespaceKVs(null).forEach((key, v) -> {
-                if (key.startsWith(metaStreamKvPrefix)) {
+                if (key.startsWith(metaStreamKvPrefix) || key.startsWith(linkingExpansionKvPrefix)) {
                     metaStreamKvList.add(key);
                 }
             });
