@@ -178,7 +178,7 @@ public class RouterInV2 implements NonBlockingLocalRouterHandler {
         req.unpackLinkCf.thenComposeAsync(buf -> {
             try {
                 ZoneRouterProduceRequest zoneRouterProduceRequest = ZoneRouterPackReader.decodeDataBlock(buf).get(0);
-                return append0(req.channelOffset, zoneRouterProduceRequest, false, req.appendFuture);
+                return append0(req.channelOffset, zoneRouterProduceRequest, false, req.appendFuture, eventLoop);
             } finally {
                 buf.release();
             }
@@ -220,9 +220,10 @@ public class RouterInV2 implements NonBlockingLocalRouterHandler {
         }
         try {
             short orderHint = channelOffset == null ? orderHint(zoneRouterProduceRequest) : channelOffset.orderHint();
-            appendEventLoop(orderHint).execute(() -> {
+            EventLoop eventLoop = appendEventLoop(orderHint);
+            eventLoop.execute(() -> {
                 try {
-                    FutureUtil.propagate(append0(channelOffset, zoneRouterProduceRequest, true, appendFuture), cf);
+                    FutureUtil.propagate(append0(channelOffset, zoneRouterProduceRequest, true, appendFuture, eventLoop), cf);
                 } catch (Throwable ex) {
                     cf.completeExceptionally(ex);
                 }
@@ -244,7 +245,8 @@ public class RouterInV2 implements NonBlockingLocalRouterHandler {
         ChannelOffset channelOffset,
         ZoneRouterProduceRequest zoneRouterProduceRequest,
         boolean local,
-        AtomicReference<CompletableFuture<?>> appendFuture
+        AtomicReference<CompletableFuture<?>> appendFuture,
+        EventLoop eventLoop
     ) {
         long startNanos = time.nanoseconds();
         CompletableFuture<AutomqZoneRouterResponseData.Response> cf = new CompletableFuture<>();
@@ -252,7 +254,7 @@ public class RouterInV2 implements NonBlockingLocalRouterHandler {
         cf.whenComplete((resp, ex) -> appendFuture.get()
             .whenComplete((nil, appendEx) -> FutureUtil.suppress(zoneRouterProduceRequest::close, LOGGER)));
         cf.whenComplete((resp, ex) -> ZeroZoneMetricsManager.IN_APPEND_PARTITION_LATENCY.record(time.nanoseconds() - startNanos));
-        ZeroZoneThreadLocalContext.newWriteContext(channelOffset, appendFuture);
+        ZeroZoneThreadLocalContext.newWriteContext(channelOffset, appendFuture, eventLoop);
         try {
             ZoneRouterProduceRequest.Flag flag = new ZoneRouterProduceRequest.Flag(zoneRouterProduceRequest.flag());
             ProduceRequestData data = zoneRouterProduceRequest.data();
