@@ -22,7 +22,9 @@ package kafka.automq.zerozone;
 import kafka.automq.interceptor.ProduceRequestArgs;
 import kafka.log.streamaspect.ElasticLogFileRecords;
 import kafka.log.streamaspect.ElasticStreamSlice;
+import kafka.server.RequestLocal;
 import kafka.server.streamaspect.ElasticKafkaApis;
+import kafka.server.streamaspect.ElasticReplicaManager;
 
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.compress.Compression;
@@ -52,11 +54,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import scala.Function2;
+import scala.runtime.BoxedUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -67,7 +72,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
@@ -266,6 +273,41 @@ public class RouterInV2Test {
             respond(pending.get(), Errors.NONE);
             assertTrue(response.isDone());
             assertEquals(0, fixture.manager.epochInflight(1).get());
+        }
+    }
+
+    /** A coordinator callback must resume the append and complete its delayed actions on the original event loop. */
+    @Test
+    public void testVerificationCallbackResumesOnAppendEventLoop() throws Exception {
+        ElasticReplicaManager replicaManager = mock(ElasticReplicaManager.class);
+        doCallRealMethod().when(replicaManager).verifyTransactionCallbackWrapper(isNull(), any());
+        EventLoop appendEventLoop = new EventLoop("router-in-verification-append", true);
+        RequestLocal local = RequestLocal.withThreadConfinedCaching();
+        ChannelOffset channelOffset = offset();
+        CompletableFuture<Function2<RequestLocal, String, BoxedUnit>> callback = new CompletableFuture<>();
+        CompletableFuture<Thread> appendThread = new CompletableFuture<>();
+        AtomicReference<RequestLocal> appendLocal = new AtomicReference<>();
+        AtomicReference<ChannelOffset> appendOffset = new AtomicReference<>();
+        try {
+            appendEventLoop.submit(() -> {
+                ZeroZoneThreadLocalContext.newWriteContext(channelOffset, new AtomicReference<>(), appendEventLoop);
+                callback.complete(replicaManager.verifyTransactionCallbackWrapper(null, (requestLocal, result) -> {
+                    appendLocal.set(requestLocal);
+                    appendOffset.set(ZeroZoneThreadLocalContext.writeContext().detach().channelOffset());
+                    appendThread.complete(Thread.currentThread());
+                    return BoxedUnit.UNIT;
+                }));
+            }).get(5, TimeUnit.SECONDS);
+
+            callback.get(5, TimeUnit.SECONDS).apply(local, "verified");
+            assertSame(appendEventLoop, appendThread.get(5, TimeUnit.SECONDS));
+            assertSame(local, appendLocal.get());
+            assertSame(channelOffset, appendOffset.get());
+            appendEventLoop.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            verify(replicaManager).tryCompleteActions();
+        } finally {
+            appendEventLoop.shutdownGracefully().get(5, TimeUnit.SECONDS);
+            local.close();
         }
     }
 
