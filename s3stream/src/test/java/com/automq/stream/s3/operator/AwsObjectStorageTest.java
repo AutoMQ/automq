@@ -54,6 +54,7 @@ import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Error;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
+import software.amazon.awssdk.services.s3.model.ServerSideEncryption;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyRequest;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyResponse;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
@@ -661,6 +662,79 @@ public class AwsObjectStorageTest {
         Assertions.assertEquals("data/source-key", requests.get(0).sourceKey());
         Assertions.assertEquals("archive-bucket", requests.get(0).destinationBucket());
         Assertions.assertEquals("archive/renamed-key", requests.get(0).destinationKey());
+    }
+
+    /**
+     * Given serverSideEncryption values in any letter case, when parsed, then they resolve to the SDK enum; blank or
+     * absent values disable explicit SSE and unknown values are rejected.
+     */
+    @Test
+    void testParseServerSideEncryption() {
+        Assertions.assertNull(AwsObjectStorage.parseServerSideEncryption(null));
+        Assertions.assertNull(AwsObjectStorage.parseServerSideEncryption(" "));
+        Assertions.assertEquals(ServerSideEncryption.AES256, AwsObjectStorage.parseServerSideEncryption("AES256"));
+        Assertions.assertEquals(ServerSideEncryption.AES256, AwsObjectStorage.parseServerSideEncryption("aes256"));
+        Assertions.assertEquals(ServerSideEncryption.AWS_KMS, AwsObjectStorage.parseServerSideEncryption("aws:kms"));
+        Assertions.assertEquals(ServerSideEncryption.AWS_KMS_DSSE, AwsObjectStorage.parseServerSideEncryption("AWS:KMS:DSSE"));
+        IllegalArgumentException ex = Assertions.assertThrows(IllegalArgumentException.class,
+            () -> AwsObjectStorage.parseServerSideEncryption("AES128"));
+        Assertions.assertTrue(ex.getMessage().contains("AES256"), ex.getMessage());
+    }
+
+    /**
+     * Given an invalid serverSideEncryption URI value, when the storage is constructed, then construction fails
+     * before any S3 client is created.
+     */
+    @Test
+    void testInvalidServerSideEncryptionInBucketUriRejected() {
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new AwsObjectStorage(
+            BucketURI.parse("0@s3://bucket?region=us-east-1&serverSideEncryption=bogus"),
+            Map.of(), NetworkBandwidthLimiter.NOOP, NetworkBandwidthLimiter.NOOP, false, false, "test"));
+    }
+
+    /**
+     * Given configured SSE, when writing, copying, and starting a multipart upload, then every object-creating
+     * request carries the SSE header; without configuration no header is sent.
+     */
+    @Test
+    void testServerSideEncryptionAppliedToObjectCreatingRequests() throws Exception {
+        S3AsyncClient s3 = mock(S3AsyncClient.class);
+        List<PutObjectRequest> puts = new ArrayList<>();
+        List<CopyObjectRequest> copies = new ArrayList<>();
+        List<CreateMultipartUploadRequest> multiparts = new ArrayList<>();
+        when(s3.putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class))).thenAnswer(invocation -> {
+            puts.add(invocation.getArgument(0));
+            return CompletableFuture.completedFuture(null);
+        });
+        when(s3.copyObject(any(CopyObjectRequest.class))).thenAnswer(invocation -> {
+            copies.add(invocation.getArgument(0));
+            return CompletableFuture.completedFuture(CopyObjectResponse.builder().build());
+        });
+        when(s3.createMultipartUpload(any(CreateMultipartUploadRequest.class))).thenAnswer(invocation -> {
+            multiparts.add(invocation.getArgument(0));
+            return CompletableFuture.completedFuture(CreateMultipartUploadResponse.builder().uploadId("upload").build());
+        });
+
+        AwsObjectStorage encrypted = new AwsObjectStorage(s3, s3, "bucket", ChecksumAlgorithm.UNKNOWN_TO_SDK_VERSION,
+            ServerSideEncryption.AES256);
+        AwsObjectStorage plain = new AwsObjectStorage(s3, "bucket");
+        ByteBuf data = TestUtils.random(16);
+        try {
+            for (AwsObjectStorage storage : List.of(encrypted, plain)) {
+                storage.doWrite(ObjectStorage.WriteOptions.DEFAULT, "key", data).get();
+                storage.doCopy("src-bucket", "src", "key").get();
+                storage.doCreateMultipartUpload(ObjectStorage.WriteOptions.DEFAULT, "key").get();
+            }
+        } finally {
+            data.release();
+        }
+
+        Assertions.assertEquals(ServerSideEncryption.AES256, puts.get(0).serverSideEncryption());
+        Assertions.assertEquals(ServerSideEncryption.AES256, copies.get(0).serverSideEncryption());
+        Assertions.assertEquals(ServerSideEncryption.AES256, multiparts.get(0).serverSideEncryption());
+        Assertions.assertNull(puts.get(1).serverSideEncryption());
+        Assertions.assertNull(copies.get(1).serverSideEncryption());
+        Assertions.assertNull(multiparts.get(1).serverSideEncryption());
     }
 
     @Test

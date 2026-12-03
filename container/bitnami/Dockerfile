@@ -1,7 +1,7 @@
 # Copyright Broadcom, Inc. All Rights Reserved.
 # SPDX-License-Identifier: APACHE-2.0
 
-FROM docker.io/bitnami/minideb:bookworm as extractor
+FROM docker.io/bitnami/minideb:bookworm AS extractor
 
 COPY automq-*.tgz /tmp/
 RUN mkdir -p /output && \
@@ -9,7 +9,6 @@ RUN mkdir -p /output && \
 
 FROM docker.io/bitnami/minideb:bookworm
 
-ARG DOWNLOADS_URL="downloads.bitnami.com/files/stacksmith"
 ARG JAVA_EXTRA_SECURITY_DIR="/bitnami/java/extra-security"
 ARG TARGETARCH
 
@@ -32,19 +31,18 @@ SHELL ["/bin/bash", "-o", "errexit", "-o", "nounset", "-o", "pipefail", "-c"]
 # Install required system packages and dependencies
 RUN apt-get update && apt-get install -y ca-certificates curl procps zlib1g libjemalloc-dev && \
     apt-get clean && rm -rf /var/lib/apt/lists /var/cache/apt/archives
-RUN mkdir -p /tmp/bitnami/pkg/cache/ ; cd /tmp/bitnami/pkg/cache/ || exit 1 ; \
-    COMPONENTS=( \
-      "jre-21.0.6-10-1-linux-${OS_ARCH}-debian-12" \
-    ) ; \
-    for COMPONENT in "${COMPONENTS[@]}"; do \
-      if [ ! -f "${COMPONENT}.tar.gz" ]; then \
-        curl -SsLf "https://${DOWNLOADS_URL}/${COMPONENT}.tar.gz" -O ; \
-        curl -SsLf "https://${DOWNLOADS_URL}/${COMPONENT}.tar.gz.sha256" -O ; \
-      fi ; \
-      sha256sum -c "${COMPONENT}.tar.gz.sha256" ; \
-      tar -zxf "${COMPONENT}.tar.gz" -C /opt/bitnami --strip-components=2 --no-same-owner ; \
-      rm -rf "${COMPONENT}".tar.gz{,.sha256} ; \
-    done
+# Temurin 21.0.13.1+2 includes the fix for CVE-2026-114938.
+RUN case "${OS_ARCH}" in \
+      amd64) temurin_arch=x64; sha256=18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0 ;; \
+      arm64) temurin_arch=aarch64; sha256=52bc58323d9266538a6361a3cf8365fc1186dd9510d7f33f623681c4aabb7e72 ;; \
+      *) echo "Unsupported architecture: ${OS_ARCH}" >&2; exit 1 ;; \
+    esac && \
+    curl -fsSL "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_${temurin_arch}_linux_hotspot_21.0.13.1_2.tar.gz" \
+      -o /tmp/temurin-jre.tar.gz && \
+    printf '%s  %s\n' "${sha256}" /tmp/temurin-jre.tar.gz | sha256sum -c - && \
+    mkdir -p /opt/bitnami/java && \
+    tar -zxf /tmp/temurin-jre.tar.gz -C /opt/bitnami/java --strip-components=1 --no-same-owner && \
+    rm /tmp/temurin-jre.tar.gz
 COPY --from=extractor --chown=1001:0 /output /opt/bitnami/kafka
 RUN chmod g+rwX /opt/bitnami
 RUN find / -perm /6000 -type f -exec chmod a-s {} \; || true
