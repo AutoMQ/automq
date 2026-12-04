@@ -135,6 +135,10 @@ public class ProducerStateEntry {
     }
 
     public Optional<BatchMetadata> findDuplicateBatch(RecordBatch batch) {
+        return findDuplicateBatch(batch, true);
+    }
+
+    public Optional<BatchMetadata> findDuplicateBatch(RecordBatch batch, boolean inferEarlierDuplicates) {
         // AutoMQ inject start
         if (batch.producerEpoch() != producerEpoch) {
             return Optional.empty();
@@ -155,7 +159,7 @@ public class ProducerStateEntry {
                 );
             }
         }
-        if (front != null) {
+        if (front != null && inferEarlierDuplicates) {
             // regard the batch as duplicated if it is before the first cached batch
             boolean batchBeforeFront = contains(
                 decrementSequence(front.firstSeq(), 65536),
