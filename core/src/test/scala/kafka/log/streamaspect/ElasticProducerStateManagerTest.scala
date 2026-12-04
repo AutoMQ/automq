@@ -21,7 +21,7 @@ package kafka.log.streamaspect
 
 import kafka.utils.TestUtils
 import org.apache.kafka.common.TopicPartition
-import org.apache.kafka.common.errors.{InvalidProducerEpochException, InvalidTxnStateException, OutOfOrderSequenceException, TransactionCoordinatorFencedException}
+import org.apache.kafka.common.errors.{DuplicateSequenceException, InvalidProducerEpochException, InvalidTxnStateException, OutOfOrderSequenceException, TransactionCoordinatorFencedException}
 import org.apache.kafka.common.internals.Topic
 import org.apache.kafka.common.record.{ControlRecordType, EndTransactionMarker, Record, RecordBatch}
 import org.apache.kafka.common.utils.{MockTime, Utils}
@@ -92,6 +92,127 @@ class ElasticProducerStateManagerTest {
 
         // Incorrect epoch
         assertThrows(classOf[InvalidProducerEpochException], () => append(stateManager, producerId, epoch, 0, 0L, 4L))
+    }
+
+    @Test
+    def testRoutedStateWaitsForReplicationAndEnforcesNextSequence(): Unit = {
+        val manager = stateManager.asInstanceOf[ElasticProducerStateManager]
+        manager.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(producerId, 3.toShort, 0, 3, 10L, 13L, time.milliseconds()))
+        manager.applyRoutedBatches(13L)
+        assertFalse(manager.lastEntry(producerId).isPresent)
+        manager.applyRoutedBatches(14L)
+        assertEquals(3, manager.lastEntry(producerId).get.lastSeq)
+        assertFalse(manager.lastEntry(producerId).get.currentTxnFirstOffset.isPresent)
+        assertThrows(classOf[OutOfOrderSequenceException], () => append(manager, producerId, 3.toShort, 5, 14L))
+        append(manager, producerId, 3.toShort, 4, 14L)
+        append(manager, producerId, 3.toShort, 5, 15L)
+        assertEquals(5, manager.lastEntry(producerId).get.lastSeq)
+    }
+
+    @Test
+    def testRoutedSnapshotPersistsWithoutAdvancingLogOffset(): Unit = {
+        val manager = stateManager.asInstanceOf[ElasticProducerStateManager]
+        manager.updateMapEndOffset(14L)
+        manager.takeSnapshot()
+        manager.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(producerId, 3.toShort, 0, 3, 10L, 13L, time.milliseconds()))
+        manager.applyRoutedBatches(14L)
+        manager.persistRoutedState().join()
+        val recovered = new ElasticProducerStateManager(partition, logDir, maxTransactionTimeoutMs,
+            producerStateManagerConfig, time, snapshotsMap, _ => CompletableFuture.completedFuture(null))
+        recovered.truncateAndReload(0L, 14L, time.milliseconds())
+        assertEquals(3, recovered.lastEntry(producerId).get.lastSeq)
+        append(recovered, producerId, 3.toShort, 4, 14L)
+    }
+
+    @Test
+    def testRoutedSequenceGapAfterSnapshotRecovery(): Unit = {
+        val manager = stateManager.asInstanceOf[ElasticProducerStateManager]
+        val epoch = 3.toShort
+        manager.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(producerId, epoch, 997, 1000, 10L, 13L, time.milliseconds()))
+        manager.applyRoutedBatches(14L)
+        manager.updateMapEndOffset(14L)
+        manager.persistRoutedState().join()
+        val recovered = new ElasticProducerStateManager(partition, logDir, maxTransactionTimeoutMs,
+            producerStateManagerConfig, time, snapshotsMap, _ => CompletableFuture.completedFuture(null))
+        recovered.truncateAndReload(0L, 14L, time.milliseconds())
+        assertEquals(1000, recovered.lastEntry(producerId).get.lastSeq)
+
+        recovered.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(producerId, epoch, 1004, 1007, 17L, 20L, time.milliseconds()))
+        recovered.applyRoutedBatches(20L)
+        assertEquals(1000, recovered.lastEntry(producerId).get.lastSeq)
+        assertTrue(recovered.persistRoutedState().isCompletedExceptionally)
+        recovered.applyRoutedBatches(21L)
+        assertEquals(1007, recovered.lastEntry(producerId).get.lastSeq)
+        assertFalse(recovered.lastEntry(producerId).get.currentTxnFirstOffset.isPresent)
+
+        recovered.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(producerId, epoch, 1001, 1003, 21L, 23L, time.milliseconds()))
+        recovered.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(producerId, epoch, 1007, 1008, 24L, 25L, time.milliseconds()))
+        val otherProducerId = producerId + 1
+        recovered.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(otherProducerId, epoch, 0, 0, 26L, 26L, time.milliseconds()))
+        recovered.applyRoutedBatches(27L)
+        assertEquals(1007, recovered.lastEntry(producerId).get.lastSeq)
+        assertEquals(20L, recovered.lastEntry(producerId).get.lastDataOffset)
+        assertEquals(0, recovered.lastEntry(otherProducerId).get.lastSeq)
+        assertThrows(classOf[OutOfOrderSequenceException], () => append(recovered, producerId, epoch, 1009, 27L))
+        append(recovered, producerId, epoch, 1008, 27L)
+        assertEquals(1008, recovered.lastEntry(producerId).get.lastSeq)
+    }
+
+    @Test
+    def testRecoveredRoutedStateDoesNotInferDuplicatesAcrossSequenceGap(): Unit = {
+        val manager = stateManager.asInstanceOf[ElasticProducerStateManager]
+        val epoch = 3.toShort
+        manager.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(producerId, epoch, 997, 1000, 10L, 13L, time.milliseconds()))
+        manager.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(producerId, epoch, 1004, 1007, 17L, 20L, time.milliseconds()))
+        manager.applyRoutedBatches(21L)
+        manager.updateMapEndOffset(21L)
+        manager.persistRoutedState().join()
+
+        val recovered = new ElasticProducerStateManager(partition, logDir, maxTransactionTimeoutMs,
+            producerStateManagerConfig, time, snapshotsMap, _ => CompletableFuture.completedFuture(null))
+        recovered.truncateAndReload(0L, 21L, time.milliseconds())
+        val entry = recovered.lastEntry(producerId).get
+
+        val missingBatch = mock(classOf[RecordBatch])
+        when(missingBatch.producerEpoch()).thenReturn(epoch)
+        when(missingBatch.baseSequence()).thenReturn(1001)
+        when(missingBatch.lastSequence()).thenReturn(1003)
+        assertThrows(classOf[DuplicateSequenceException], () => entry.findDuplicateBatch(missingBatch))
+        assertTrue(entry.findDuplicateBatch(missingBatch, false).isEmpty)
+        assertThrows(classOf[OutOfOrderSequenceException], () => append(recovered, producerId, epoch, 1001, 21L))
+
+        val duplicateBatch = mock(classOf[RecordBatch])
+        when(duplicateBatch.producerEpoch()).thenReturn(epoch)
+        when(duplicateBatch.baseSequence()).thenReturn(1004)
+        when(duplicateBatch.lastSequence()).thenReturn(1007)
+        assertEquals(20L, entry.findDuplicateBatch(duplicateBatch, false).get.lastOffset)
+    }
+
+    @Test
+    def testRoutedSequenceWraparoundAndEpochChange(): Unit = {
+        val manager = stateManager.asInstanceOf[ElasticProducerStateManager]
+        val epoch = 3.toShort
+        val maxSequence = Int.MaxValue
+        manager.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(producerId, epoch, maxSequence - 2, maxSequence - 2,
+            10L, 10L, time.milliseconds()))
+        manager.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(producerId, epoch, maxSequence, 1, 11L, 13L, time.milliseconds()))
+        manager.applyRoutedBatches(14L)
+        assertEquals(1, manager.lastEntry(producerId).get.lastSeq)
+
+        val ambiguousSequence = (1 << 30) + 1
+        manager.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(producerId, epoch, maxSequence - 1, maxSequence - 1,
+            14L, 14L, time.milliseconds()))
+        manager.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(producerId, epoch, ambiguousSequence, ambiguousSequence,
+            15L, 15L, time.milliseconds()))
+        manager.applyRoutedBatches(16L)
+        assertEquals(1, manager.lastEntry(producerId).get.lastSeq)
+
+        val nextEpoch = (epoch + 1).toShort
+        manager.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(producerId, nextEpoch, 0, 0, 16L, 16L, time.milliseconds()))
+        manager.recordRoutedBatch(new ElasticProducerStateManager.RoutedBatch(producerId, epoch, 2, 2, 17L, 17L, time.milliseconds()))
+        manager.applyRoutedBatches(18L)
+        assertEquals(nextEpoch, manager.lastEntry(producerId).get.producerEpoch)
+        assertEquals(0, manager.lastEntry(producerId).get.lastSeq)
     }
 
     @Test

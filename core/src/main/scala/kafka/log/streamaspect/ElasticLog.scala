@@ -1100,6 +1100,9 @@ object ElasticLog extends Logging {
             val producerStateManager = new ElasticProducerStateManager(topicPartition, dir,
                 maxTransactionTimeoutMs, producerStateManagerConfig, time, snapshotsMap,
                 kv => metaStream.append(kv).thenApply(_ => null))
+            if (metaStream.hasRoutedProducerState()) {
+                producerStateManager.useLastBatchInSnapshots()
+            }
             val logMeta = metaMap.get(MetaStream.LOG_META_KEY)
                 .map(_.asInstanceOf[ElasticLogMeta]).getOrElse(new ElasticLogMeta())
             val leaderEpochCheckpointMeta = metaMap.get(MetaStream.LEADER_EPOCH_CHECKPOINT_KEY)
