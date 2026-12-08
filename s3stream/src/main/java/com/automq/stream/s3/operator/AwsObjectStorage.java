@@ -114,7 +114,8 @@ public class AwsObjectStorage extends AbstractObjectStorage {
     private static final Logger READINESS_CHECK_LOGGER = LoggerFactory.getLogger("ObjectStorageReadinessCheck");
     public static final String S3_API_NO_SUCH_KEY = "NoSuchKey";
     private static final Set<String> RETRIABLE_DELETE_OBJECT_ERROR_CODES = Set.of(
-        "InternalError", "ServiceUnavailable", "SlowDown", "RequestTimeout", "OperationAborted");
+        "InternalError", "ServiceUnavailable", "SlowDown", "RequestTimeout", "OperationAborted",
+        "429", "TooManyRequests");
     private static final int DELETE_OBJECT_ERROR_LOG_SAMPLE_LIMIT = 10;
     public static final String PATH_STYLE_KEY = "pathStyle";
     public static final String CHECKSUM_ALGORITHM_KEY = "checksumAlgorithm";
@@ -248,7 +249,7 @@ public class AwsObjectStorage extends AbstractObjectStorage {
             }
             successKeys.remove(error.key());
             DeleteObjectError deleteObjectError = new DeleteObjectError(error.code(), -1, error.message());
-            if (RETRIABLE_DELETE_OBJECT_ERROR_CODES.contains(error.code())) {
+            if (isRetriableDeleteError(error.code())) {
                 retriableKeys.put(error.key(), deleteObjectError);
             } else {
                 failedKeys.put(error.key(), deleteObjectError);
@@ -486,7 +487,11 @@ public class AwsObjectStorage extends AbstractObjectStorage {
 
     private boolean isRetriableDeleteError(DeleteObjectError error) {
         return isRetriableStatus(error.statusCode())
-            || RETRIABLE_DELETE_OBJECT_ERROR_CODES.contains(error.code());
+            || isRetriableDeleteError(error.code());
+    }
+
+    private boolean isRetriableDeleteError(String code) {
+        return code != null && RETRIABLE_DELETE_OBJECT_ERROR_CODES.contains(code);
     }
 
     private boolean isRetriableStatus(int statusCode) {

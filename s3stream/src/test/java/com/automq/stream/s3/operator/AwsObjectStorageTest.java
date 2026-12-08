@@ -795,15 +795,25 @@ public class AwsObjectStorageTest {
             .errors(
                 S3Error.builder().key("missing").code("NoSuchKey").message("missing").build(),
                 S3Error.builder().key("retry").code("SlowDown").message("slow down").build(),
+                S3Error.builder().key("retry-429-code").code("429").message("rate limited").build(),
+                S3Error.builder().key("retry-429-name").code("TooManyRequests").message("rate limited").build(),
+                S3Error.builder().key("null-code").message("TooManyRequests").build(),
+                S3Error.builder().key("access-denied-message").code("AccessDenied").message("TooManyRequests").build(),
                 S3Error.builder().key("fail").code("AccessDenied").message("denied").build())
             .build();
 
         DeleteObjectsException ex = Assertions.assertThrows(
             DeleteObjectsException.class,
-            () -> storage.checkDeleteObjectsResponse(response, List.of("ok", "missing", "retry", "fail")));
+            () -> storage.checkDeleteObjectsResponse(response,
+                List.of("ok", "missing", "retry", "retry-429-code", "retry-429-name",
+                    "null-code", "access-denied-message", "fail")));
 
         Assertions.assertEquals(Set.of("ok", "missing"), ex.getSuccessKeys());
         Assertions.assertTrue(ex.getRetriableKeys().containsKey("retry"));
+        Assertions.assertTrue(ex.getRetriableKeys().containsKey("retry-429-code"));
+        Assertions.assertTrue(ex.getRetriableKeys().containsKey("retry-429-name"));
+        Assertions.assertTrue(ex.getFailedKeyErrors().containsKey("null-code"));
+        Assertions.assertTrue(ex.getFailedKeyErrors().containsKey("access-denied-message"));
         Assertions.assertTrue(ex.getFailedKeyErrors().containsKey("fail"));
     }
 
