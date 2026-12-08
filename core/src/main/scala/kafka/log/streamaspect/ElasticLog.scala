@@ -419,9 +419,16 @@ class ElasticLog(val metaStream: MetaStream,
                                 case _ =>
                                     None
                             }
-                            CompletableFuture.supplyAsync(() => {
-                                addAbortedTransactions(startOffset, finalSegmentOpt.get, fetchDataInfo, upperBoundOpt)
-                            }, readAsyncThread)
+                            CompletableFuture.completedFuture(fetchDataInfo).thenApplyAsync(dataInfo => {
+                                addAbortedTransactions(startOffset, finalSegmentOpt.get, dataInfo, upperBoundOpt)
+                            }, readAsyncThread).whenComplete((_, error) => {
+                                if (error != null) {
+                                    fetchDataInfo.records match {
+                                        case records: PooledMemoryRecords => records.release()
+                                        case _ =>
+                                    }
+                                }
+                            })
                         } else {
                             CompletableFuture.completedFuture(fetchDataInfo)
                         }
