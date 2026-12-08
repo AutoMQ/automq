@@ -51,12 +51,20 @@ class PartitionWriteTask {
 
     public PartitionWriteTask(Partition partition, long startOffset, long endOffset, PartitionWriteTaskContext ctx) {
         this.partition = partition;
-        this.taskStartOffset = Math.max(startOffset, partition.log().get().logStartOffset());
+        this.taskStartOffset = ctx.replayFromCommittedOffset ? startOffset : Math.max(startOffset, partition.log().get().logStartOffset());
         this.endOffset = endOffset;
         this.ctx = ctx;
     }
 
     public CompletableFuture<Void> run() {
+        if (ctx.replayFromCommittedOffset) {
+            long logStartOffset = partition.log().get().logStartOffset();
+            if (taskStartOffset < logStartOffset) {
+                ctx.requireReset = true;
+                LOGGER.error("[TABLE_REPLAY_OFFSET_EXPIRED],{},offset={},logStartOffset={}", partition.topicPartition(), taskStartOffset, logStartOffset);
+                return CompletableFuture.completedFuture(null);
+            }
+        }
         run0(taskStartOffset);
         return cf;
     }
