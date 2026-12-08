@@ -91,22 +91,27 @@ class PartitionWriteTask {
     }
 
     private void handleReadResult(long startOffset, FetchDataInfo rst) {
+        if (!ctx.requireReset && !ctx.lastFlushCf.isDone()) {
+            // Avoid concurrent write and flush to the same writer.
+            ctx.lastFlushCf.whenComplete((nil, ex) -> {
+                if (ex != null) {
+                    ctx.requireReset = true;
+                    try {
+                        releaseRecords(rst);
+                    } finally {
+                        cf.complete(null);
+                    }
+                } else {
+                    ctx.eventLoop.execute(() -> handleReadResult(startOffset, rst), ctx.priority);
+                }
+            });
+            return;
+        }
+
         BufferSupplier bufferSupplier = BufferSupplier.create();
         try {
             if (ctx.requireReset) {
                 cf.complete(null);
-                return;
-            }
-            if (!ctx.lastFlushCf.isDone()) {
-                // Avoid concurrent write and flush to the same writer
-                ctx.lastFlushCf.whenComplete((nil, ex) -> {
-                    if (ex != null) {
-                        ctx.requireReset = true;
-                        cf.complete(null);
-                    } else {
-                        ctx.eventLoop.execute(() -> handleReadResult(startOffset, rst), ctx.priority);
-                    }
-                });
                 return;
             }
             TimerUtil timer = new TimerUtil();
@@ -160,10 +165,14 @@ class PartitionWriteTask {
             LOGGER.error("[HANDLE_READ_RESULT_FAIL],{},{}-{}", this, startOffset, endOffset, e);
             cf.complete(null);
         } finally {
-            if (rst.records instanceof PooledResource) {
-                ((PooledResource) rst.records).release();
-            }
+            releaseRecords(rst);
             bufferSupplier.close();
+        }
+    }
+
+    private static void releaseRecords(FetchDataInfo result) {
+        if (result.records instanceof PooledResource records) {
+            records.release();
         }
     }
 
