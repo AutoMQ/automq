@@ -845,6 +845,12 @@ class ElasticReplicaManager(
         } else {
           readInfo.fetchedData
         }
+        if (fetchDataInfo ne readInfo.fetchedData) {
+          readInfo.fetchedData.records match {
+            case records: PooledResource => records.release()
+            case _ =>
+          }
+        }
         readInfoToReadResult(readInfo, fetchInfo.logStartOffset, fetchTimeMs, fetchDataInfo, preferredReadReplica)
       }).exceptionally(e => _exception2LogReadResult(e))
     }
