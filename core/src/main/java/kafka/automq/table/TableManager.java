@@ -58,7 +58,8 @@ public class TableManager implements PartitionLifecycleListener {
     public TableManager(MetadataCache metadataCache, KafkaConfig config) {
         this.metadataCache = metadataCache;
         this.config = config;
-        this.catalog = new CatalogFactory().newCatalog(config);
+        CatalogType catalogType = CatalogFactory.catalogType(config);
+        this.catalog = new CatalogFactory().newCatalog(config, catalogType);
         if (this.catalog == null) {
             channel = null;
             coordinatorEventLoops = null;
@@ -66,7 +67,7 @@ public class TableManager implements PartitionLifecycleListener {
             return;
         }
         this.channel = new Channel(config);
-        this.tableWorkers = new TableWorkers(catalog, channel, config);
+        this.tableWorkers = new TableWorkers(catalog, channel, config, catalogType);
         this.coordinatorEventLoops = new EventLoop[Math.max(Systems.CPU_CORES / 2, 1)];
         for (int i = 0; i < coordinatorEventLoops.length; i++) {
             this.coordinatorEventLoops[i] = new EventLoop("table-coordinator-" + i);

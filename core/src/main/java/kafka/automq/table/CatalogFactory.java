@@ -42,7 +42,7 @@ import java.security.PrivilegedAction;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Optional;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 import static java.nio.file.StandardOpenOption.CREATE;
@@ -50,16 +50,25 @@ import static java.nio.file.StandardOpenOption.TRUNCATE_EXISTING;
 
 public class CatalogFactory {
     private static final Logger LOGGER = LoggerFactory.getLogger(CatalogFactory.class);
+    private static final String CATALOG_CONFIG_PREFIX = "automq.table.topic.catalog.";
     private static final String CATALOG_TYPE_CONFIG = "type";
 
     public Catalog newCatalog(KafkaConfig config) {
-        return new Builder(config).build();
+        return newCatalog(config, catalogType(config));
+    }
+
+    Catalog newCatalog(KafkaConfig config, CatalogType catalogType) {
+        return new Builder(config, catalogType).build();
+    }
+
+    static CatalogType catalogType(KafkaConfig config) {
+        Object value = config.originalsWithPrefix(CATALOG_CONFIG_PREFIX).get(CATALOG_TYPE_CONFIG);
+        return CatalogType.fromConfig(Objects.toString(value, null));
     }
 
     static class Builder {
         final KafkaConfig config;
 
-        String catalogImpl;
         BucketURI bucketURI;
         final Map<String, Object> catalogConfigs;
         final Map<String, Object> hadoopConfigs;
@@ -68,12 +77,11 @@ public class CatalogFactory {
         UserGroupInformation ugi = null;
         Catalog catalog = null;
 
-        Builder(KafkaConfig config) {
+        Builder(KafkaConfig config, CatalogType catalogType) {
             this.config = config;
-            catalogConfigs = config.originalsWithPrefix("automq.table.topic.catalog.");
+            catalogConfigs = config.originalsWithPrefix(CATALOG_CONFIG_PREFIX);
             hadoopConfigs = config.originalsWithPrefix("automq.table.topic.hadoop.");
-            String catalogType = Optional.ofNullable(catalogConfigs.get(CATALOG_TYPE_CONFIG)).map(Object::toString).orElse(null);
-            if (StringUtils.isBlank(catalogType)) {
+            if (catalogType == null) {
                 return;
             }
             bucketURI = config.automq().dataBuckets().get(0);
@@ -81,30 +89,19 @@ public class CatalogFactory {
             options.put("ref", "main");
             options.put("client.region", bucketURI.region());
             options.put("client.credentials-provider", "kafka.automq.table.CredentialProviderHolder");
-            switch (catalogType) {
-                case "glue":
-                    withGlue();
-                    break;
-                case "nessie":
-                    withNessie();
-                    break;
-                case "tablebucket":
-                    withTableBucket();
-                    break;
-                case "hive":
-                    withHive();
-                    break;
-                case "rest":
-                    withRest();
-                    break;
-                default:
-                    throw new IllegalArgumentException("Unsupported catalog type: " + catalogType);
-            }
+            String catalogImpl = switch (catalogType) {
+                case GLUE -> withGlue();
+                case NESSIE -> withNessie();
+                case S3_TABLES -> withTableBucket();
+                case HIVE -> withHive();
+                case REST -> withRest();
+            };
             catalogConfigs.forEach((k, v) -> options.put(k, v.toString()));
             hadoopConf = mergeHadoopConfig(hadoopConfigs, hadoopConf);
             options.remove(CATALOG_TYPE_CONFIG);
-            LOGGER.info("[TABLE_MANAGER_START],catalog={},options={},hadoopConfig={}", catalogType, options, hadoopConf);
-            this.catalog = runAs(() -> CatalogUtil.loadCatalog(catalogImpl, catalogType, options, hadoopConf));
+            String catalogName = catalogType.configValue();
+            LOGGER.info("[TABLE_MANAGER_START],catalog={},options={},hadoopConfig={}", catalogName, options, hadoopConf);
+            this.catalog = runAs(() -> CatalogUtil.loadCatalog(catalogImpl, catalogName, options, hadoopConf));
         }
 
         private Object mergeHadoopConfig(Map<String, Object> from, Object hadoopConf) {
@@ -125,28 +122,28 @@ public class CatalogFactory {
             return catalog;
         }
 
-        private void withGlue() {
-            catalogImpl = "org.apache.iceberg.aws.glue.GlueCatalog";
+        private String withGlue() {
             if (StringUtils.isNotBlank(bucketURI.endpoint())) {
                 options.put("glue.endpoint", bucketURI.endpoint().replaceFirst("s3", "glue"));
             }
             putDataBucketAsWarehouse(false);
+            return "org.apache.iceberg.aws.glue.GlueCatalog";
         }
 
-        private void withNessie() {
+        private String withNessie() {
             // nessie config extension e.g.
             // automq.table.topic.catalog.uri=http://localhost:19120/api/v2
-            catalogImpl = "org.apache.iceberg.nessie.NessieCatalog";
             putDataBucketAsWarehouse(false);
+            return "org.apache.iceberg.nessie.NessieCatalog";
         }
 
-        private void withTableBucket() {
+        private String withTableBucket() {
             // table bucket config extension e.g.
             // automq.table.topic.catalog.warehouse=table bucket arn
-            catalogImpl = "software.amazon.s3tables.iceberg.S3TablesCatalog";
+            return "software.amazon.s3tables.iceberg.S3TablesCatalog";
         }
 
-        private void withHive() {
+        private String withHive() {
             // hive config extension e.g.
             // automq.table.topic.catalog.uri=thrift://xxx:9083
             // kerberos authentication
@@ -155,7 +152,6 @@ public class CatalogFactory {
 
             // simple authentication
             // - automq.table.topic.catalog.auth=simple://?username=xxx
-            catalogImpl = "org.apache.iceberg.hive.HiveCatalog";
             putDataBucketAsWarehouse(true);
 
             hadoopConf = new Configuration();
@@ -192,9 +188,10 @@ public class CatalogFactory {
             } catch (Throwable e) {
                 throw new RuntimeException(e);
             }
+            return "org.apache.iceberg.hive.HiveCatalog";
         }
 
-        private void withRest() {
+        private String withRest() {
             // rest config extension e.g.
             // automq.table.topic.catalog.uri=http://127.0.0.1:9001/iceberg
             // If a token is set, HTTP requests use the value as a bearer token in the HTTP Authorization header.
@@ -205,8 +202,8 @@ public class CatalogFactory {
             // automq.table.topic.catalog.credential=
             // automq.table.topic.catalog.token=
             // automq.table.topic.catalog.scope=
-            catalogImpl = "org.apache.iceberg.rest.RESTCatalog";
             putDataBucketAsWarehouse(false);
+            return "org.apache.iceberg.rest.RESTCatalog";
         }
 
         private Catalog runAs(Supplier<Catalog> func) {

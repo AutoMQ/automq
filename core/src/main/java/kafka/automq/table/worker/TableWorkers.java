@@ -20,6 +20,7 @@
 package kafka.automq.table.worker;
 
 import kafka.automq.AutoMQConfig;
+import kafka.automq.table.CatalogType;
 import kafka.automq.table.Channel;
 import kafka.automq.table.events.CommitRequest;
 import kafka.automq.table.events.Envelope;
@@ -48,6 +49,7 @@ public class TableWorkers {
     private static final Logger LOGGER = LoggerFactory.getLogger(TableWorkers.class);
     public static final ScheduledExecutorService SCHEDULER = Threads.newSingleThreadScheduledExecutor("table-workers", true, LOGGER);
     private final Catalog catalog;
+    private final CatalogType catalogType;
     private final Channel channel;
     private final Channel.SubChannel subChannel;
     private final EventLoopWorker[] workers;
@@ -60,8 +62,9 @@ public class TableWorkers {
     private volatile boolean closed = false;
 
 
-    public TableWorkers(Catalog catalog, Channel channel, KafkaConfig config) {
+    public TableWorkers(Catalog catalog, Channel channel, KafkaConfig config, CatalogType catalogType) {
         this.catalog = catalog;
+        this.catalogType = catalogType;
         this.channel = channel;
         this.subChannel = channel.subscribeControl();
         workers = new EventLoopWorker[Math.max(Systems.CPU_CORES / 2, 1)];
@@ -113,7 +116,7 @@ public class TableWorkers {
                     if (worker == null) {
                         WorkerConfig config = new WorkerConfig(partition);
                         IcebergWriterFactory writerFactory = new IcebergWriterFactory(catalog,
-                            TableIdentifierUtil.of(config.namespace(), partition.topic()), recordProcessorFactory, config, partition.topic());
+                            TableIdentifierUtil.of(config.namespace(), partition.topic()), recordProcessorFactory, config, partition.topic(), catalogType);
                         worker = new TopicPartitionsWorker(partition.topic(), config,
                             writerFactory, channel, eventLoop, eventLoops, flushExecutor, commitLimiter);
                     }

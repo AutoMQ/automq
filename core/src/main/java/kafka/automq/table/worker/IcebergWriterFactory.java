@@ -19,6 +19,7 @@
 
 package kafka.automq.table.worker;
 
+import kafka.automq.table.CatalogType;
 import kafka.automq.table.process.RecordProcessorFactory;
 
 import org.apache.iceberg.PartitionSpec;
@@ -32,10 +33,11 @@ public class IcebergWriterFactory implements WriterFactory {
     private final WorkerConfig config;
     private final String topic;
 
-    public IcebergWriterFactory(Catalog catalog, TableIdentifier tableIdentifier, RecordProcessorFactory recordProcessorFactory, WorkerConfig config, String topic) {
+    public IcebergWriterFactory(Catalog catalog, TableIdentifier tableIdentifier, RecordProcessorFactory recordProcessorFactory,
+        WorkerConfig config, String topic, CatalogType catalogType) {
         this.topic = topic;
         this.tableIdentifier = tableIdentifier;
-        this.icebergTableManager = new IcebergTableManager(catalog, tableIdentifier, config);
+        this.icebergTableManager = new IcebergTableManager(catalog, tableIdentifier, config, catalogType);
         this.recordProcessorFactory = recordProcessorFactory;
         this.config = config;
     }
@@ -54,5 +56,20 @@ public class IcebergWriterFactory implements WriterFactory {
     @Override
     public void reset() {
         icebergTableManager.reset();
+    }
+
+    @Override
+    public boolean needsTableReplay() {
+        return icebergTableManager.needsTableReplay();
+    }
+
+    @Override
+    public void reloadTable() {
+        icebergTableManager.reloadTable();
+    }
+
+    @Override
+    public void completeTableReplay() {
+        icebergTableManager.completeTableReplay();
     }
 }

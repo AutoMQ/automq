@@ -19,6 +19,8 @@
 
 package kafka.automq.table.worker;
 
+import kafka.automq.table.CatalogType;
+
 import com.google.common.collect.ImmutableMap;
 
 import org.apache.iceberg.PartitionSpec;
@@ -51,11 +53,13 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -82,6 +86,42 @@ public class IcebergTableManagerTest {
         Table table = manager.getTableOrCreate(schema);
         assertNotNull(table);
         assertEquals(table, manager.getTableOrCreate(schema));
+    }
+
+    /**
+     * A UUID mismatch skips schema retries and requires replay with the current catalog table and spec.
+     */
+    @Test
+    public void reloadsCurrentTableAfterSchemaRefreshMismatch() {
+        TableIdentifier tableId = randomTableId();
+        Catalog lookup = mock(Catalog.class);
+        Table stale = mock(Table.class);
+        Table current = mock(Table.class);
+        Schema oldSchema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
+        Schema newSchema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(2, "label", Types.StringType.get()));
+        PartitionSpec currentSpec = PartitionSpec.builderFor(newSchema).identity("id").build();
+        when(stale.schema()).thenReturn(oldSchema);
+        when(stale.spec()).thenReturn(PartitionSpec.unpartitioned());
+        when(current.spec()).thenReturn(currentSpec);
+        when(lookup.loadTable(tableId)).thenReturn(stale, current);
+        doThrow(new IllegalStateException("Table UUID does not match: current=stale != refreshed=current")).when(stale).refresh();
+        IcebergTableManager manager = new IcebergTableManager(lookup, tableId, mock(WorkerConfig.class), CatalogType.S3_TABLES);
+
+        assertThrows(IcebergTableManager.TableUuidMismatchException.class,
+            () -> manager.handleSchemaChangesWithFlush(newSchema, () -> { }));
+        verify(stale).refresh();
+        assertTrue(manager.needsTableReplay());
+        assertSame(stale, manager.getTableOrCreate(oldSchema));
+        manager.reset();
+        assertTrue(manager.needsTableReplay());
+        assertNull(manager.spec());
+        manager.reloadTable();
+        assertSame(current, manager.getTableOrCreate(newSchema));
+        assertEquals(currentSpec, manager.spec());
+        assertTrue(manager.needsTableReplay());
+        manager.completeTableReplay();
+        assertFalse(manager.needsTableReplay());
     }
 
     /**
