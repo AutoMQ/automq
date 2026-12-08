@@ -57,6 +57,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -108,7 +109,23 @@ class PartitionWriteTaskTest {
         verifyBatchClosedBeforeFetchRelease();
     }
 
+    /**
+     * A deferred write keeps its fetch records until the previous flush finishes and the write runs.
+     */
+    @Test
+    void releasesDeferredFetchAfterWriting() throws Exception {
+        PartitionWriteTaskContext context = runTask(new CompletableFuture<>());
+
+        verify(writer, times(2)).write(eq(PARTITION_ID), any());
+        assertFalse(context.requireReset);
+        verifyBatchClosedBeforeFetchRelease();
+    }
+
     private PartitionWriteTaskContext runTask() throws Exception {
+        return runTask(CompletableFuture.completedFuture(null));
+    }
+
+    private PartitionWriteTaskContext runTask(CompletableFuture<Void> previousFlush) throws Exception {
         Partition partition = TestUtils.partition(PARTITION_ID, 0);
         FetchDataInfo fetch = new FetchDataInfo(null, new PooledRecords(zstdRecords(), releaseFetch));
         when(partition.log().get().readAsync(eq(START_OFFSET), anyInt(), eq(FetchIsolation.TXN_COMMITTED), eq(true)))
@@ -119,8 +136,16 @@ class PartitionWriteTaskTest {
         EventLoops.EventLoopRef eventLoopRef = new EventLoops.EventLoopRef(new EventLoops.EventLoopWrapper(eventLoop));
         try {
             PartitionWriteTaskContext context = new PartitionWriteTaskContext(writer, eventLoopRef, null, null, 0);
+            context.lastFlushCf = previousFlush;
             PartitionWriteTask task = new PartitionWriteTask(partition, START_OFFSET, END_OFFSET, context);
-            CompletableFuture.supplyAsync(task::run, eventLoop).thenCompose(completion -> completion).get(10, TimeUnit.SECONDS);
+            CompletableFuture<Void> completion = CompletableFuture.supplyAsync(task::run, eventLoop).get(10, TimeUnit.SECONDS);
+            if (!previousFlush.isDone()) {
+                eventLoop.submit(() -> { }).get(10, TimeUnit.SECONDS);
+                verify(releaseFetch, never()).run();
+                verify(writer, never()).write(eq(PARTITION_ID), any());
+                previousFlush.complete(null);
+            }
+            completion.get(10, TimeUnit.SECONDS);
             return context;
         } finally {
             // The task future can complete before handleReadResult releases the fetch.
