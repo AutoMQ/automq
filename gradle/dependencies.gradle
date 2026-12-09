@@ -99,9 +99,9 @@ versions += [
   grgit: "4.1.1",
   httpclient: "4.5.14",
   // AutoMQ inject start
-  jackson: "2.21.8",
+  jackson: "2.23.0",
   // jackson-annotations uses the minor version, as specified by the Jackson BOM.
-  jacksonAnnotationsVersion: "2.21",
+  jacksonAnnotationsVersion: "2.23",
   // AutoMQ inject end
   jacoco: "0.8.10",
   javassist: "3.29.2-GA",
@@ -178,7 +178,7 @@ versions += [
   // AutoMQ inject start
   commonLang: "3.18.0",
   parquet: "1.15.2",
-  parquetJackson: "1.18.0",
+  parquetJackson: "1.18.2",
   thrift: "0.23.0",
   ant: "1.10.15",
   aircompressor: "2.0.3",
