@@ -143,7 +143,7 @@ versions += [
   kafka_35: "3.5.2",
   kafka_36: "3.6.2",
   kafka_37: "3.7.1",
-  lz4: "1.10.1",
+  lz4: "1.15.0",
   mavenArtifact: "3.9.6",
   plexusUtils: "3.6.1",
   metrics: "2.2.0",
@@ -169,10 +169,10 @@ versions += [
   // AutoMQ inject start
   snakeyaml: "2.5",
   // AutoMQ inject end
-  snappy: "1.1.10.5",
+  snappy: "1.1.10.12",
   spotbugs: "4.8.0",
   zinc: "1.9.2",
-  zstd: "1.5.6-3",
+  zstd: "1.5.7-29",
   zookeeper: "3.8.6",
 
   // AutoMQ inject start
