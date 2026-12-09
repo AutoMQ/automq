@@ -848,11 +848,55 @@ class GroupMetadataManager(brokerId: Int,
     }
   }
 
+  // AutoMQ inject start
+  @volatile private var managedOffsetCleanup = Option.empty[(TopicPartition, java.util.function.Consumer[GroupMetadata])]
+
+  /** Protects a partition from expiration and invokes its cleanup callback under the group lock. */
+  def registerManagedOffsetCleanup(topicPartition: TopicPartition, cleanup: java.util.function.Consumer[GroupMetadata]): Unit = {
+    managedOffsetCleanup = Some((topicPartition, cleanup))
+  }
+
+  /** Appends a tombstone and removes the cached offset only if the current committed value still matches. */
+  def deleteOffsetIf(group: GroupMetadata, topicPartition: TopicPartition,
+                     predicate: java.util.function.Predicate[OffsetAndMetadata]): Boolean = group.inLock {
+    group.offset(topicPartition) match {
+      case Some(offset) if (groupMetadataCache.get(group.groupId) eq group) &&
+        !group.hasPendingOffsetCommitsForTopicPartition(topicPartition) && predicate.test(offset) =>
+        val partitionId = partitionFor(group.groupId)
+        val offsetsPartition = new TopicPartition(Topic.GROUP_METADATA_TOPIC_NAME, partitionId)
+        (getMagic(partitionId), replicaManager.onlinePartition(offsetsPartition)) match {
+          case (Some(magic), Some(partition)) =>
+            val key = GroupMetadataManager.offsetCommitKey(group.groupId, topicPartition)
+            val tombstone = new SimpleRecord(time.milliseconds(), key, null)
+            val records = MemoryRecords.withRecords(magic, 0L, compression, TimestampType.CREATE_TIME, tombstone)
+            partition.appendRecordsToLeader(records, origin = AppendOrigin.COORDINATOR, requiredAcks = 1,
+              requestLocal = RequestLocal.NoCaching)
+            group.removeOffsets(Seq(topicPartition))
+            true
+          case _ => false
+        }
+      case _ => false
+    }
+  }
+  // AutoMQ inject end
+
   // visible for testing
   private[group] def cleanupGroupMetadata(): Unit = {
     val currentTimestamp = time.milliseconds()
+    // AutoMQ inject start
+    val managedCleanup = managedOffsetCleanup
+    val protectedPartition = managedCleanup.map(_._1)
+    // AutoMQ inject end
     val numOffsetsRemoved = cleanupGroupMetadata(groupMetadataCache.values, RequestLocal.NoCaching,
-      _.removeExpiredOffsets(currentTimestamp, config.offsetsRetentionMs))
+      // AutoMQ inject start
+      group => {
+        managedCleanup.foreach { case (topicPartition, cleanup) =>
+          if (group.offset(topicPartition).isDefined)
+            cleanup.accept(group)
+        }
+        group.removeExpiredOffsets(currentTimestamp, config.offsetsRetentionMs, protectedPartition)
+      })
+      // AutoMQ inject end
     offsetExpiredSensor.record(numOffsetsRemoved)
     if (numOffsetsRemoved > 0)
       info(s"Removed $numOffsetsRemoved expired offsets in ${time.milliseconds() - currentTimestamp} milliseconds.")

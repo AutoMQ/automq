@@ -51,7 +51,7 @@ import org.apache.kafka.server.metrics.KafkaYammerMetrics
 import org.apache.kafka.server.util.{KafkaScheduler, MockTime}
 import org.apache.kafka.storage.internals.log.{AppendOrigin, FetchDataInfo, FetchIsolation, LogAppendInfo, LogOffsetMetadata, VerificationGuard}
 import org.junit.jupiter.api.Assertions._
-import org.junit.jupiter.api.{AfterEach, BeforeEach, Test}
+import org.junit.jupiter.api.{AfterEach, BeforeEach, Tag, Test}
 import org.mockito.{ArgumentCaptor, ArgumentMatchers}
 import org.mockito.ArgumentMatchers.{any, anyInt, anyLong, anyShort}
 import org.mockito.Mockito.{mock, reset, times, verify, when}
@@ -1856,6 +1856,54 @@ class GroupMetadataManagerTest {
       any(),
       any())
     verify(replicaManager, times(2)).getMagic(any())
+  }
+
+  /** Periodic cleanup expires ordinary offsets, but only deletes managed offsets matching the current value. */
+  @Tag("S3Unit")
+  @Test
+  def testManagedOffsetCleanup(): Unit = {
+    val managedPartition = new TopicPartition("managed", 0)
+    val ordinaryPartition = new TopicPartition("ordinary", 0)
+    val group = groupMetadataManager.addGroup(new GroupMetadata(groupId, Empty, time))
+    groupMetadataManager.addOwnedPartition(groupPartitionId)
+    val oldOffset = OffsetAndMetadata(0L, "", time.milliseconds(), time.milliseconds() + 1)
+    val newOffset = oldOffset.copy(offset = 1L)
+    group.initializeOffsets(Map(
+      managedPartition -> CommitRecordMetadataAndOffset(Some(0L), oldOffset),
+      ordinaryPartition -> CommitRecordMetadataAndOffset(Some(1L), oldOffset)), immutable.Map.empty)
+    mockGetPartition()
+    expectAppendMessage(Errors.NONE)
+    val records = ArgumentCaptor.forClass(classOf[MemoryRecords])
+    when(partition.appendRecordsToLeader(records.capture(),
+      origin = ArgumentMatchers.eq(AppendOrigin.COORDINATOR), requiredAcks = anyInt(),
+      any(), any())).thenReturn(LogAppendInfo.UNKNOWN_LOG_APPEND_INFO)
+
+    var shouldDelete = false
+    groupMetadataManager.registerManagedOffsetCleanup(managedPartition, currentGroup => {
+      if (shouldDelete)
+        groupMetadataManager.deleteOffsetIf(currentGroup, managedPartition, _.offset == oldOffset.offset)
+    })
+
+    time.sleep(2)
+    groupMetadataManager.cleanupGroupMetadata()
+    assertEquals(None, group.offset(ordinaryPartition))
+    assertEquals(Some(oldOffset), group.offset(managedPartition))
+
+    val managedTopicIdPartition = new TopicIdPartition(Uuid.ZERO_UUID, managedPartition)
+    group.prepareOffsetCommit(immutable.Map(managedTopicIdPartition -> newOffset))
+    shouldDelete = true
+    groupMetadataManager.cleanupGroupMetadata()
+    assertEquals(Some(oldOffset), group.offset(managedPartition))
+    group.onOffsetCommitAppend(managedTopicIdPartition, CommitRecordMetadataAndOffset(Some(2L), newOffset))
+    groupMetadataManager.cleanupGroupMetadata()
+    assertEquals(Some(newOffset), group.offset(managedPartition))
+
+    assertTrue(groupMetadataManager.deleteOffsetIf(group, managedPartition, _.offset == newOffset.offset))
+    assertEquals(None, group.offset(managedPartition))
+    assertEquals(2, records.getAllValues.size())
+    val tombstone = records.getValue.records().iterator().next()
+    assertEquals(ByteBuffer.wrap(GroupMetadataManager.offsetCommitKey(groupId, managedPartition)), tombstone.key())
+    assertNull(tombstone.value())
   }
 
   @Test

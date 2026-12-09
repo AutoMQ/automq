@@ -803,12 +803,19 @@ private[group] class GroupMetadata(val groupId: String, initialState: GroupState
     }.toMap
   }
 
-  def removeExpiredOffsets(currentTimestamp: Long, offsetRetentionMs: Long): Map[TopicPartition, OffsetAndMetadata] = {
+  // AutoMQ inject start
+  /** Excludes the optional protected partition from periodic expiration. */
+  def removeExpiredOffsets(currentTimestamp: Long, offsetRetentionMs: Long,
+                           protectedPartition: Option[TopicPartition] = None): Map[TopicPartition, OffsetAndMetadata] = {
+  // AutoMQ inject end
 
     def getExpiredOffsets(baseTimestamp: CommitRecordMetadataAndOffset => Long,
                           subscribedTopics: Set[String] = Set.empty): Map[TopicPartition, OffsetAndMetadata] = {
       offsets.filter {
         case (topicPartition, commitRecordMetadataAndOffset) =>
+          // AutoMQ inject start
+          !protectedPartition.contains(topicPartition) &&
+          // AutoMQ inject end
           !subscribedTopics.contains(topicPartition.topic()) &&
           !pendingOffsetCommits.contains(topicPartition) && {
             commitRecordMetadataAndOffset.offsetAndMetadata.expireTimestamp match {
