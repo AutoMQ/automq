@@ -147,7 +147,7 @@ versions += [
   mavenArtifact: "3.9.6",
   plexusUtils: "3.6.1",
   metrics: "2.2.0",
-  netty: "4.1.137.Final",
+  netty: "4.1.142.Final",
   opentelemetryProto: "1.0.0-alpha",
   // AutoMQ inject start
   protobuf: "4.32.1",
@@ -196,7 +196,7 @@ versions += [
   jna:"5.2.0",
   guava:"32.0.1-jre",
   hdrHistogram:"2.1.12",
-  nettyTcnativeBoringSsl: "2.0.69.Final",
+  nettyTcnativeBoringSsl: "2.0.87.Final",
   grpc: "1.65.0",
   avro: "1.11.4",
   confluentSchema: "7.8.0",
