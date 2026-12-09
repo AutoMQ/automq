@@ -164,6 +164,11 @@ public class StreamControlManager {
     private static final AttributeKey<String> LABEL_NODE_ID = AttributeKey.stringKey("node_id");
     private static final long ARCHIVE_METADATA_RECONCILIATION_INTERVAL_MINUTES = 1L;
 
+    private static final int DEFAULT_MAX_RECORDS_PER_BATCH = 50_000;
+
+    private final int maxRecordsPerBatch;
+    private final StreamDeletionManager streamDeletionManager;
+    private final ScheduledExecutorService cleanupScheduler;
     private final Logger log;
 
     /**
@@ -207,6 +212,23 @@ public class StreamControlManager {
         ReplicationControlManager replicationControlManager,
         ObjectStorage objectStorage,
         Time time) {
+        this(quorumController, snapshotRegistry, logContext, s3ObjectControlManager, clusterControlManager,
+            featureControlManager, replicationControlManager, objectStorage, time, DEFAULT_MAX_RECORDS_PER_BATCH);
+    }
+
+    /** Bounds atomic stream deletions by the same record limit as the Controller metadata log. */
+    public StreamControlManager(
+        QuorumController quorumController,
+        SnapshotRegistry snapshotRegistry,
+        LogContext logContext,
+        S3ObjectControlManager s3ObjectControlManager,
+        ClusterControlManager clusterControlManager,
+        FeatureControlManager featureControlManager,
+        ReplicationControlManager replicationControlManager,
+        ObjectStorage objectStorage,
+        Time time,
+        int maxRecordsPerBatch) {
+        this.maxRecordsPerBatch = maxRecordsPerBatch;
         this.snapshotRegistry = snapshotRegistry;
         this.log = AsyncLogger.wrap(logContext.logger(StreamControlManager.class));
         this.nextAssignedStreamId = new TimelineLong(snapshotRegistry);
@@ -216,7 +238,7 @@ public class StreamControlManager {
         this.stream2node = new TimelineHashMap<>(snapshotRegistry, 100000);
         this.node2streams = new HashMap<>();
 
-        ScheduledExecutorService cleanupScheduler = Executors.newSingleThreadScheduledExecutor(
+        this.cleanupScheduler = Executors.newSingleThreadScheduledExecutor(
             ThreadUtils.createThreadFactory("stream-cleanup-scheduler", true));
 
         this.quorumController = quorumController;
@@ -229,6 +251,9 @@ public class StreamControlManager {
             (nodeId, nodeEpoch) -> nodeEpochCheck(nodeId, nodeEpoch),
             streamId -> streamsMetadata.get(streamId), snapshotRegistry);
 
+        this.streamDeletionManager = new StreamDeletionManager(quorumController, snapshotRegistry,
+            streamsMetadata, s3ObjectControlManager, maxRecordsPerBatch, logContext);
+        cleanupScheduler.scheduleWithFixedDelay(streamDeletionManager::schedule, 5, 5, TimeUnit.SECONDS);
         cleanupScheduler.scheduleWithFixedDelay(this::triggerCleanupScaleInNodes, 30, 30, TimeUnit.MINUTES);
         cleanupScheduler.scheduleWithFixedDelay(streamArchiveControlManager::reconcile,
             ARCHIVE_METADATA_RECONCILIATION_INTERVAL_MINUTES,
@@ -251,6 +276,22 @@ public class StreamControlManager {
             }
             result.record(streamsMetadata.values().stream().mapToInt(it -> it.streamObjects().size()).sum());
         });
+    }
+
+    /** Stops periodic cleanup when the Controller shuts down. */
+    public void close() {
+        streamDeletionManager.close();
+        cleanupScheduler.shutdownNow();
+    }
+
+    StreamDeletionManager streamDeletionManager() {
+        return streamDeletionManager;
+    }
+
+    private static void addClientTag(S3StreamRecord.TagCollection tags, String key, String value) {
+        if (!StreamTags.DeleteMark.KEY.equals(key)) {
+            tags.add(new S3StreamRecord.Tag().setKey(key).setValue(value));
+        }
     }
 
     public ControllerResult<CreateStreamResponse> createStream(int nodeId, long nodeEpoch,
@@ -278,7 +319,7 @@ public class StreamControlManager {
         AutoMQVersion autoMQVersion = featureControlManager.autoMQVersion();
         if (autoMQVersion.isStreamTagsSupported()) {
             S3StreamRecord.TagCollection tags = new S3StreamRecord.TagCollection();
-            request.tags().forEach(tag -> tags.add(new S3StreamRecord.Tag().setKey(tag.key()).setValue(tag.value())));
+            request.tags().forEach(tag -> addClientTag(tags, tag.key(), tag.value()));
             s3StreamRecord.setTags(tags);
         }
         ApiMessageAndVersion record = new ApiMessageAndVersion(s3StreamRecord, autoMQVersion.streamRecordVersion());
@@ -295,6 +336,11 @@ public class StreamControlManager {
      */
     public ControllerResult<UpdateStreamResponse> updateStreamArchive(int nodeId, long nodeEpoch,
         StreamArchiveOperation request) {
+        if (isDeletionMarked(request.streamId())) {
+            UpdateStreamResponse response = new UpdateStreamResponse();
+            response.setErrorCode(Errors.STREAM_NOT_EXIST.code());
+            return ControllerResult.of(Collections.emptyList(), response);
+        }
         return streamArchiveControlManager.update(nodeId, nodeEpoch, request);
     }
 
@@ -356,13 +402,13 @@ public class StreamControlManager {
         }
 
         // verify stream exist
-        if (!this.streamsMetadata.containsKey(streamId)) {
+        StreamRuntimeMetadata streamMetadata = liveStream(streamId);
+        if (streamMetadata == null) {
             resp.setErrorCode(Errors.STREAM_NOT_EXIST.code());
             log.warn("[OpenStream] stream not exist. streamId={}, nodeId={}, nodeEpoch={}", streamId, nodeId, nodeEpoch);
             return ControllerResult.of(Collections.emptyList(), resp);
         }
         // verify epoch match
-        StreamRuntimeMetadata streamMetadata = this.streamsMetadata.get(streamId);
         if (streamMetadata.currentEpoch() > epoch) {
             resp.setErrorCode(Errors.STREAM_FENCED.code());
             log.warn("[OpenStream] steam has been fenced. streamId={}, streamEpoch={}, requestEpoch={}, nodeId={}, nodeEpoch={}",
@@ -409,8 +455,10 @@ public class StreamControlManager {
         if (request.tags().size() > 0 && autoMQVersion.isStreamTagsSupported()) {
             // Compatible with the stream created in the old version, add missing tags for the stream.
             S3StreamRecord.TagCollection tags = new S3StreamRecord.TagCollection();
-            request.tags().forEach(tag -> tags.add(new S3StreamRecord.Tag().setKey(tag.key()).setValue(tag.value())));
-            s3StreamRecord.setTags(tags);
+            request.tags().forEach(tag -> addClientTag(tags, tag.key(), tag.value()));
+            if (!tags.isEmpty()) {
+                s3StreamRecord.setTags(tags);
+            }
         }
         records.add(new ApiMessageAndVersion(s3StreamRecord, autoMQVersion.streamRecordVersion()));
         // get new range's start offset
@@ -706,10 +754,31 @@ public class StreamControlManager {
             log.warn("[DELETE_STREAM],[FAIL]: stream not exist. streamId={}", streamId);
             return ControllerResult.of(Collections.emptyList(), resp);
         }
+        if (streamMetadata.isDeletionMarked()) {
+            return ControllerResult.of(Collections.emptyList(), resp);
+        }
         if (streamMetadata.currentState() != StreamState.CLOSED) {
             log.warn("[DELETE_STREAM],[FAIL]: stream is not closed. streamId={}", streamId);
             resp.setErrorCode(Errors.STREAM_NOT_CLOSED.code());
             return ControllerResult.of(Collections.emptyList(), resp);
+        }
+
+        long requiredRecords = streamMetadata.streamObjects().size() + 1L;
+        if (requiredRecords > maxRecordsPerBatch) {
+            AutoMQVersion version = featureControlManager.autoMQVersion();
+            if (!version.isStreamTagsSupported() || maxRecordsPerBatch < 2) {
+                log.error("Cannot delete stream {} with {} records at version {} and batch limit {}",
+                    streamId, requiredRecords, version, maxRecordsPerBatch);
+                resp.setErrorCode(Errors.STREAM_INNER_ERROR.code());
+                return ControllerResult.of(Collections.emptyList(), resp);
+            }
+            S3StreamRecord marker = new S3StreamRecord().setStreamId(streamId)
+                .setEpoch(streamMetadata.currentEpoch()).setRangeIndex(streamMetadata.currentRangeIndex())
+                .setStartOffset(streamMetadata.startOffset()).setStreamState(streamMetadata.currentState().toByte());
+            streamMetadata.tags().forEach((key, value) -> addClientTag(marker.tags(), key, value));
+            marker.tags().add(new S3StreamRecord.Tag().setKey(StreamTags.DeleteMark.KEY).setValue(StreamTags.DeleteMark.VALUE));
+            return ControllerResult.atomicOf(Collections.singletonList(
+                new ApiMessageAndVersion(marker, version.streamRecordVersion())), resp);
         }
 
         // generate remove stream record
@@ -827,6 +896,10 @@ public class StreamControlManager {
                 records.add(s3StreamSetObject.toRecord(version));
             } else {
                 List<StreamOffsetRange> indexes = streamRanges.stream()
+                    .filter(range -> {
+                        StreamRuntimeMetadata stream = streamsMetadata.get(range.streamId());
+                        return stream == null || !stream.isDeletionMarked();
+                    })
                     .map(range -> new StreamOffsetRange(range.streamId(), range.startOffset(), range.endOffset()))
                     .collect(Collectors.toList());
                 s3StreamSetObject = new S3StreamSetObject(objectId, nodeId, indexes, orderId, dataTs);
@@ -887,7 +960,8 @@ public class StreamControlManager {
         List<ApiMessageAndVersion> records,
         CommitStreamSetObjectRequestData req, CommitStreamSetObjectResponseData resp, long committedTs) {
         for (StreamObject streamObject : streamObjects) {
-            if (streamsMetadata.containsKey(streamObject.streamId())) {
+            StreamRuntimeMetadata stream = streamsMetadata.get(streamObject.streamId());
+            if (stream != null && !stream.isDeletionMarked()) {
                 ControllerResult<Errors> streamObjectCommitResult = this.s3ObjectControlManager.commitObject(streamObject.objectId(),
                     streamObject.objectSize(), committedTs, streamObject.attributes());
                 if (streamObjectCommitResult.response() == Errors.REDUNDANT_OPERATION) {
@@ -904,7 +978,7 @@ public class StreamControlManager {
                 }
                 records.addAll(streamObjectCommitResult.records());
                 records.add(new S3StreamObject(streamObject.objectId(), streamObject.streamId(), streamObject.startOffset(), streamObject.endOffset()).toRecord(featureControlManager.autoMQVersion()));
-            } else {
+            } else if (stream == null || !stream.streamObjects().containsKey(streamObject.objectId())) {
                 log.info("stream already deleted, then fast delete the stream object from compaction. streamId={}, streamObject={}, streamSetObjectId={}, nodeId={}, nodeEpoch={}",
                     streamObject.streamId(), streamObject, req.objectId(), req.nodeId(), req.nodeEpoch());
                 ControllerResult<Boolean> deleteRst = this.s3ObjectControlManager.markDestroyObjects(List.of(streamObject.objectId()), List.of(CompactOperations.DEEP_DELETE));
@@ -919,7 +993,7 @@ public class StreamControlManager {
         CommitStreamSetObjectRequestData req, CommitStreamSetObjectResponseData resp) {
         Errors continuityCheckResult = Errors.NONE;
         for (StreamOffsetRange range : streamOffsetRanges(streamRanges, streamObjects)) {
-            StreamRuntimeMetadata streamMetadata = streamsMetadata.get(range.streamId());
+            StreamRuntimeMetadata streamMetadata = liveStream(range.streamId());
             if (streamMetadata == null) {
                 continue;
             }
@@ -1021,7 +1095,7 @@ public class StreamControlManager {
         // owner's WAL is committed. Scan them all so any later normal WAL commit by this node also
         // removes entries made inactive by trim or stream deletion.
         for (NodeWALUncommittedOffset uncommittedOffsetRange : nodeMetadata.uncommittedOffsets().values()) {
-            StreamRuntimeMetadata streamMetadata = streamsMetadata.get(uncommittedOffsetRange.streamId());
+            StreamRuntimeMetadata streamMetadata = liveStream(uncommittedOffsetRange.streamId());
             if (streamMetadata == null || historicalWALResponsibility(streamMetadata, nodeId) == null) {
                 offsets.add(new NodeWALUncommittedOffset(uncommittedOffsetRange.streamId(),
                     uncommittedOffsetRange.endOffset(), uncommittedOffsetRange.endOffset()));
@@ -1043,7 +1117,7 @@ public class StreamControlManager {
     }
 
     private boolean isCurrentOwnerCommit(long streamId, int nodeId) {
-        StreamRuntimeMetadata streamMetadata = streamsMetadata.get(streamId);
+        StreamRuntimeMetadata streamMetadata = liveStream(streamId);
         RangeMetadata currentRange = streamMetadata == null ? null : streamMetadata.currentRangeMetadata();
         return currentRange != null && currentRange.nodeId() == nodeId
             && historicalWALResponsibility(streamMetadata, nodeId) == null;
@@ -1111,6 +1185,11 @@ public class StreamControlManager {
         List<Long> sourceObjectIds = data.sourceObjectIds();
         CommitStreamObjectResponseData resp = new CommitStreamObjectResponseData();
         long committedTs = System.currentTimeMillis();
+
+        if (isDeletionMarked(streamId)) {
+            resp.setErrorCode(Errors.STREAM_NOT_EXIST.code());
+            return ControllerResult.of(Collections.emptyList(), resp);
+        }
 
         if (overlapsArchiveProtectedRange(data)) {
             resp.setErrorCode(Errors.STREAM_ARCHIVE_STATE_CONFLICT.code());
@@ -1534,6 +1613,16 @@ public class StreamControlManager {
         return Errors.NONE;
     }
 
+    private boolean isDeletionMarked(long streamId) {
+        StreamRuntimeMetadata stream = streamsMetadata.get(streamId);
+        return stream != null && stream.isDeletionMarked();
+    }
+
+    private StreamRuntimeMetadata liveStream(long streamId) {
+        StreamRuntimeMetadata stream = streamsMetadata.get(streamId);
+        return stream == null || stream.isDeletionMarked() ? null : stream;
+    }
+
     /**
      * Check whether this node is the owner of this stream.
      */
@@ -1646,36 +1735,31 @@ public class StreamControlManager {
 
     public void replay(S3StreamRecord record) {
         long streamId = record.streamId();
-        // already exist, update the stream's metadata
-        if (this.streamsMetadata.containsKey(streamId)) {
-            StreamRuntimeMetadata streamMetadata = this.streamsMetadata.get(streamId);
-            StreamState newState = StreamState.fromByte(record.streamState());
+        StreamRuntimeMetadata streamMetadata = streamsMetadata.get(streamId);
+        if (streamMetadata == null) {
+            streamMetadata = new StreamRuntimeMetadata(streamId, record.epoch(), record.rangeIndex(),
+                record.startOffset(), StreamState.fromByte(record.streamState()), Collections.emptyMap(), snapshotRegistry);
+            streamsMetadata.put(streamId, streamMetadata);
+        } else {
             streamMetadata.startOffset(record.startOffset());
             streamMetadata.endOffset(record.startOffset());
             streamMetadata.currentEpoch(record.epoch());
             streamMetadata.currentRangeIndex(record.rangeIndex());
-            streamMetadata.currentState(newState);
-            if (streamMetadata.tags().isEmpty() && record.tags().size() > 0) {
-                Map<String, String> tags = new HashMap<>();
-                record.tags().forEach(tag -> tags.put(tag.key(), tag.value()));
-                streamMetadata.setTags(tags);
-            }
-            streamArchiveControlManager.onStreamCreated(streamId);
-            return;
+            streamMetadata.currentState(StreamState.fromByte(record.streamState()));
         }
-        Map<String, String> tags = new HashMap<>();
-        record.tags().forEach(tag -> tags.put(tag.key(), tag.value()));
-        // not exist, create a new stream
-        StreamRuntimeMetadata streamMetadata = new StreamRuntimeMetadata(record.streamId(), record.epoch(), record.rangeIndex(),
-            record.startOffset(), StreamState.fromByte(record.streamState()), tags, this.snapshotRegistry);
-        this.streamsMetadata.put(streamId, streamMetadata);
+        if (!record.tags().isEmpty()) {
+            Map<String, String> tags = new HashMap<>();
+            record.tags().forEach(tag -> tags.put(tag.key(), tag.value()));
+            streamMetadata.setTags(tags);
+        }
         streamArchiveControlManager.onStreamCreated(streamId);
-
+        streamDeletionManager.onStreamReplayed(streamId, streamMetadata.isDeletionMarked());
     }
 
     public void replay(RemoveS3StreamRecord record) {
         long streamId = record.streamId();
         StreamRuntimeMetadata streamMetadata = this.streamsMetadata.remove(streamId);
+        streamDeletionManager.onStreamRemoved(streamId);
         if (streamMetadata == null) {
             return;
         }
