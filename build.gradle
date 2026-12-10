@@ -1015,6 +1015,11 @@ project(':core') {
       implementation "org.apache.httpcomponents.core5:httpcore5-h2:${versions.httpcore5}"
       implementation "commons-beanutils:commons-beanutils:${versions.beanutils}"
       implementation "org.bouncycastle:bcprov-jdk18on:${versions.bcprov}"
+      implementation "commons-codec:commons-codec:${versions.commonsCodec}"
+      implementation "org.apache.commons:commons-configuration2:${versions.commonsConfiguration2}"
+      implementation "org.apache.httpcomponents.client5:httpclient5:${versions.httpclient5}"
+      implementation "com.nimbusds:nimbus-jose-jwt:${versions.nimbusJoseJwt}"
+      implementation "dnsjava:dnsjava:${versions.dnsjava}"
     }
     // AutoMQ inject end
     implementation libs.metrics
