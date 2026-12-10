@@ -1858,54 +1858,31 @@ class GroupMetadataManagerTest {
     verify(replicaManager, times(2)).getMagic(any())
   }
 
-  /** Given an explicit expiration, managed cleanup still deletes only the matching committed value. */
+  /** Invokes the hook under the group lock and expires offsets even if the hook fails. */
   @Tag("S3Unit")
   @Test
-  def testManagedOffsetCleanup(): Unit = {
-    val managedPartition = new TopicPartition("managed", 0)
-    val ordinaryPartition = new TopicPartition("ordinary", 0)
+  def testOffsetCleanupHook(): Unit = {
+    val topicPartition = new TopicPartition("topic", 0)
     val group = groupMetadataManager.addGroup(new GroupMetadata(groupId, Empty, time))
     groupMetadataManager.addOwnedPartition(groupPartitionId)
-    val oldOffset = OffsetAndMetadata(0L, "", time.milliseconds(), Long.MaxValue)
     val expiringOffset = OffsetAndMetadata(0L, "", time.milliseconds(), time.milliseconds() + 1)
-    val newOffset = oldOffset.copy(offset = 1L)
-    group.initializeOffsets(Map(
-      managedPartition -> CommitRecordMetadataAndOffset(Some(0L), oldOffset),
-      ordinaryPartition -> CommitRecordMetadataAndOffset(Some(1L), expiringOffset)), immutable.Map.empty)
+    group.initializeOffsets(Map(topicPartition -> CommitRecordMetadataAndOffset(Some(0L), expiringOffset)),
+      immutable.Map.empty)
     mockGetPartition()
     expectAppendMessage(Errors.NONE)
-    val records = ArgumentCaptor.forClass(classOf[MemoryRecords])
-    when(partition.appendRecordsToLeader(records.capture(),
-      origin = ArgumentMatchers.eq(AppendOrigin.COORDINATOR), requiredAcks = anyInt(),
-      any(), any())).thenReturn(LogAppendInfo.UNKNOWN_LOG_APPEND_INFO)
-
-    var generationToDelete = -1L
-    var deleted = Option.empty[OffsetAndMetadata]
-    groupMetadataManager.registerManagedOffsetCleanup(managedPartition,
-      _.offset == generationToDelete, (_, offset) => deleted = Some(offset))
+    var calls = 0
+    groupMetadataManager.registerOffsetCleanupHook { currentGroup =>
+      assertSame(group, currentGroup)
+      assertTrue(currentGroup.lock.isHeldByCurrentThread)
+      assertEquals(Some(expiringOffset), currentGroup.offset(topicPartition))
+      calls += 1
+      throw new IllegalStateException("cleanup hook failure")
+    }
 
     time.sleep(2)
     groupMetadataManager.cleanupGroupMetadata()
-    assertEquals(None, group.offset(ordinaryPartition))
-    assertEquals(Some(oldOffset), group.offset(managedPartition))
-
-    val managedTopicIdPartition = new TopicIdPartition(Uuid.ZERO_UUID, managedPartition)
-    group.prepareOffsetCommit(immutable.Map(managedTopicIdPartition -> newOffset))
-    generationToDelete = oldOffset.offset
-    groupMetadataManager.cleanupGroupMetadata()
-    assertEquals(Some(oldOffset), group.offset(managedPartition))
-    group.onOffsetCommitAppend(managedTopicIdPartition, CommitRecordMetadataAndOffset(Some(2L), newOffset))
-    groupMetadataManager.cleanupGroupMetadata()
-    assertEquals(Some(newOffset), group.offset(managedPartition))
-
-    generationToDelete = newOffset.offset
-    groupMetadataManager.cleanupGroupMetadata()
-    assertEquals(Some(newOffset), deleted)
-    assertEquals(None, group.offset(managedPartition))
-    assertEquals(2, records.getAllValues.size())
-    val tombstone = records.getValue.records().iterator().next()
-    assertEquals(ByteBuffer.wrap(GroupMetadataManager.offsetCommitKey(groupId, managedPartition)), tombstone.key())
-    assertNull(tombstone.value())
+    assertEquals(1, calls)
+    assertEquals(None, group.offset(topicPartition))
   }
 
   @Test
