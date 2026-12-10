@@ -172,7 +172,7 @@ versions += [
   snappy: "1.1.10.12",
   spotbugs: "4.8.0",
   zinc: "1.9.2",
-  zstd: "1.5.7-29",
+  zstd: "1.6.0-1",
   zookeeper: "3.8.6",
 
   // AutoMQ inject start
