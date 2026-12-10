@@ -1461,6 +1461,7 @@ project(':metadata') {
     implementation libs.nettyHttp2
     implementation libs.zstd
     implementation libs.guava
+    implementation libs.jsr305
     implementation libs.awsSdkAuth
     implementation project(':s3stream')
     implementation ("org.apache.avro:avro:${versions.avro}")
@@ -2355,6 +2356,7 @@ project(':s3stream') {
     implementation libs.argparse4j
     implementation libs.jna
     implementation libs.guava
+    implementation libs.jsr305
     implementation libs.jacksonDatabind
     implementation libs.opentelemetrySdk
     implementation 'io.opentelemetry.instrumentation:opentelemetry-instrumentation-annotations:1.32.0'
