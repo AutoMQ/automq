@@ -1020,6 +1020,13 @@ project(':core') {
       implementation "org.apache.httpcomponents.client5:httpclient5:${versions.httpclient5}"
       implementation "com.nimbusds:nimbus-jose-jwt:${versions.nimbusJoseJwt}"
       implementation "dnsjava:dnsjava:${versions.dnsjava}"
+      implementation "org.apache.kerby:kerb-core:${versions.kerby}"
+      implementation "org.apache.kerby:kerb-crypto:${versions.kerby}"
+      implementation "org.apache.kerby:kerb-util:${versions.kerby}"
+      implementation "org.apache.kerby:kerby-asn1:${versions.kerby}"
+      implementation "org.apache.kerby:kerby-config:${versions.kerby}"
+      implementation "org.apache.kerby:kerby-pkix:${versions.kerby}"
+      implementation "org.apache.kerby:kerby-util:${versions.kerby}"
     }
     // AutoMQ inject end
     implementation libs.metrics
