@@ -24,7 +24,7 @@ import java.util.{Optional, OptionalInt}
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.{CompletableFuture, ConcurrentHashMap}
-import java.util.function.Supplier
+import java.util.function.{Consumer, Supplier}
 import com.yammer.metrics.core.Gauge
 import kafka.common.OffsetAndMetadata
 import kafka.coordinator.group.GroupMetadataManager.maybeConvertOffsetCommitError
@@ -848,11 +848,38 @@ class GroupMetadataManager(brokerId: Int,
     }
   }
 
+  // AutoMQ inject start
+  @volatile private var offsetCleanupHook = Option.empty[Consumer[GroupMetadata]]
+
+  /**
+   * Installs a hook invoked under the group lock before periodic offset expiration.
+   * The hook must not acquire the coordinator's partition ownership lock.
+   */
+  def registerOffsetCleanupHook(hook: Consumer[GroupMetadata]): Unit = {
+    offsetCleanupHook = Some(hook)
+  }
+  // AutoMQ inject end
+
   // visible for testing
   private[group] def cleanupGroupMetadata(): Unit = {
     val currentTimestamp = time.milliseconds()
+    // AutoMQ inject start
+    val cleanupHook = offsetCleanupHook
+    // AutoMQ inject end
     val numOffsetsRemoved = cleanupGroupMetadata(groupMetadataCache.values, RequestLocal.NoCaching,
-      _.removeExpiredOffsets(currentTimestamp, config.offsetsRetentionMs))
+      // AutoMQ inject start
+      group => {
+        cleanupHook.foreach { hook =>
+          try {
+            hook.accept(group)
+          } catch {
+            case scala.util.control.NonFatal(error) =>
+              warn(s"Offset cleanup hook failed for group ${group.groupId}", error)
+          }
+        }
+        group.removeExpiredOffsets(currentTimestamp, config.offsetsRetentionMs)
+      })
+      // AutoMQ inject end
     offsetExpiredSensor.record(numOffsetsRemoved)
     if (numOffsetsRemoved > 0)
       info(s"Removed $numOffsetsRemoved expired offsets in ${time.milliseconds() - currentTimestamp} milliseconds.")
