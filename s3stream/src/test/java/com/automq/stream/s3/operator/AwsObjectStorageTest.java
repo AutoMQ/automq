@@ -799,6 +799,7 @@ public class AwsObjectStorageTest {
                 S3Error.builder().key("retry-429-name").code("TooManyRequests").message("rate limited").build(),
                 S3Error.builder().key("null-code").message("TooManyRequests").build(),
                 S3Error.builder().key("access-denied-message").code("AccessDenied").message("TooManyRequests").build(),
+                S3Error.builder().key("provider-specific").code("ProviderSpecificError").message("provider error").build(),
                 S3Error.builder().key("fail").code("AccessDenied").message("denied").build())
             .build();
 
@@ -806,15 +807,34 @@ public class AwsObjectStorageTest {
             DeleteObjectsException.class,
             () -> storage.checkDeleteObjectsResponse(response,
                 List.of("ok", "missing", "retry", "retry-429-code", "retry-429-name",
-                    "null-code", "access-denied-message", "fail")));
+                    "null-code", "access-denied-message", "provider-specific", "fail")));
 
         Assertions.assertEquals(Set.of("ok", "missing"), ex.getSuccessKeys());
         Assertions.assertTrue(ex.getRetriableKeys().containsKey("retry"));
         Assertions.assertTrue(ex.getRetriableKeys().containsKey("retry-429-code"));
         Assertions.assertTrue(ex.getRetriableKeys().containsKey("retry-429-name"));
-        Assertions.assertTrue(ex.getFailedKeyErrors().containsKey("null-code"));
-        Assertions.assertTrue(ex.getFailedKeyErrors().containsKey("access-denied-message"));
-        Assertions.assertTrue(ex.getFailedKeyErrors().containsKey("fail"));
+        Assertions.assertTrue(ex.getRetriableKeys().containsKey("null-code"));
+        Assertions.assertTrue(ex.getRetriableKeys().containsKey("access-denied-message"));
+        Assertions.assertTrue(ex.getRetriableKeys().containsKey("provider-specific"));
+        Assertions.assertTrue(ex.getRetriableKeys().containsKey("fail"));
+        Assertions.assertTrue(ex.getFailedKeyErrors().isEmpty());
+    }
+
+    @Test
+    void testUnknownDeleteErrorKeyRetriesAllRequestedKeys() {
+        AwsObjectStorage storage = new AwsObjectStorage(null, "bucket");
+        List<String> objectKeys = List.of("key-1", "key-2");
+        for (S3Error error : List.of(
+            S3Error.builder().key("not-requested").code("Unknown").message("unknown").build(),
+            S3Error.builder().code("Unknown").message("unknown").build())) {
+            DeleteObjectsException ex = Assertions.assertThrows(
+                DeleteObjectsException.class,
+                () -> storage.checkDeleteObjectsResponse(
+                    DeleteObjectsResponse.builder().errors(error).build(), objectKeys));
+
+            Assertions.assertEquals(Set.of("key-1", "key-2"), ex.getRetriableKeys().keySet());
+            Assertions.assertTrue(ex.getFailedKeyErrors().isEmpty());
+        }
     }
 
     private static String md5Base64(ByteBuf data) throws Exception {

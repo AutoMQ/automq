@@ -53,7 +53,6 @@ public class DeleteObjectsAccumulator {
     static final Logger LOGGER = LoggerFactory.getLogger(DeleteObjectsAccumulator.class);
     public static final int DEFAULT_DELETE_OBJECTS_MAX_BATCH_SIZE = 1000;
     public static final int DEFAULT_DELETE_OBJECTS_MAX_CONCURRENT_REQUEST_NUMBER = 100;
-    private static final int MAX_DELETE_OBJECTS_RETRY_ATTEMPTS = 5;
     private static final long DELETE_OBJECTS_RETRY_BASE_DELAY_MS = 1000;
     private static final long DELETE_OBJECTS_RETRY_MAX_DELAY_MS = 30 * 1000;
     private static final double DELETE_OBJECTS_RETRY_JITTER = 0.2;
@@ -214,13 +213,6 @@ public class DeleteObjectsAccumulator {
             Map<String, DeleteObjectError> requestFailedKeys = request.deleteObjectPath.stream()
                 .filter(path -> failedKeys.contains(path.key()))
                 .collect(Collectors.toMap(ObjectStorage.ObjectPath::key, path -> ex.getFailedKeyErrors().get(path.key())));
-
-            if (!requestRetriablePaths.isEmpty()
-                && request.retryAttempt >= MAX_DELETE_OBJECTS_RETRY_ATTEMPTS) {
-                requestRetriablePaths.forEach(path -> requestFailedKeys.put(path.key(), ex.getRetriableKeys().get(path.key())));
-                completeRequestWithFailedKeys(request.future, requestFailedKeys);
-                continue;
-            }
 
             if (requestRetriablePaths.isEmpty()) {
                 if (!requestFailedKeys.isEmpty()) {

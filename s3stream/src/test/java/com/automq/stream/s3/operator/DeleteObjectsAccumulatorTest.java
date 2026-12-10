@@ -393,7 +393,7 @@ public class DeleteObjectsAccumulatorTest {
     }
 
     @Test
-    void testRetriableKeysStopAfterBoundedRetriesAndRecordFailureMetric() throws Exception {
+    void testRetriableKeysContinueAfterFiveRetriesUntilSuccess() {
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
         doAnswer(invocation -> {
             invocation.<Runnable>getArgument(0).run();
@@ -402,19 +402,20 @@ public class DeleteObjectsAccumulatorTest {
 
         AtomicInteger attempts = new AtomicInteger();
         DeleteObjectsAccumulator accumulator = new DeleteObjectsAccumulator(10, 10, scheduler, keys -> {
-            attempts.incrementAndGet();
-            return CompletableFuture.failedFuture(new DeleteObjectsException(
-                "rate limited", Set.of(), Map.of("key", new DeleteObjectError("429", -1, "TooManyRequests")),
-                Map.of()));
+            if (attempts.incrementAndGet() <= 6) {
+                return CompletableFuture.failedFuture(new DeleteObjectsException(
+                    "rate limited", Set.of(), Map.of("key", new DeleteObjectError("429", -1, "TooManyRequests")),
+                    Map.of()));
+            }
+            return CompletableFuture.completedFuture(null);
         });
         CompletableFuture<Void> cf = new CompletableFuture<>();
-        long metricCount = failedDeleteMetricCount();
 
         accumulator.batchDeleteObjects(List.of(new ObjectStorage.ObjectPath((short) 0, "key")), cf);
 
-        assertTrue(cf.isCompletedExceptionally());
-        assertEquals(6, attempts.get());
-        assertEquals(metricCount + 6, failedDeleteMetricCount());
+        assertTrue(cf.isDone());
+        assertFalse(cf.isCompletedExceptionally());
+        assertEquals(7, attempts.get());
     }
 
     @Test

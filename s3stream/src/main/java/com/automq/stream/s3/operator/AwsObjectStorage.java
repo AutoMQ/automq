@@ -113,9 +113,6 @@ public class AwsObjectStorage extends AbstractObjectStorage {
     // use the root logger to log the error to both log file and stdout
     private static final Logger READINESS_CHECK_LOGGER = LoggerFactory.getLogger("ObjectStorageReadinessCheck");
     public static final String S3_API_NO_SUCH_KEY = "NoSuchKey";
-    private static final Set<String> RETRIABLE_DELETE_OBJECT_ERROR_CODES = Set.of(
-        "InternalError", "ServiceUnavailable", "SlowDown", "RequestTimeout", "OperationAborted",
-        "429", "TooManyRequests");
     private static final int DELETE_OBJECT_ERROR_LOG_SAMPLE_LIMIT = 10;
     public static final String PATH_STYLE_KEY = "pathStyle";
     public static final String CHECKSUM_ALGORITHM_KEY = "checksumAlgorithm";
@@ -241,23 +238,22 @@ public class AwsObjectStorage extends AbstractObjectStorage {
     void checkDeleteObjectsResponse(DeleteObjectsResponse response, List<String> objectKeys) throws Exception {
         Set<String> successKeys = new HashSet<>(objectKeys);
         Map<String, DeleteObjectError> retriableKeys = new HashMap<>();
-        Map<String, DeleteObjectError> failedKeys = new HashMap<>();
         for (S3Error error : response.errors()) {
+            DeleteObjectError deleteObjectError = new DeleteObjectError(error.code(), -1, error.message());
+            if (error.key() == null || !objectKeys.contains(error.key())) {
+                objectKeys.forEach(key -> retriableKeys.put(key, deleteObjectError));
+                continue;
+            }
             if (S3_API_NO_SUCH_KEY.equals(error.code())) {
                 // ignore for delete objects.
                 continue;
             }
             successKeys.remove(error.key());
-            DeleteObjectError deleteObjectError = new DeleteObjectError(error.code(), -1, error.message());
-            if (isRetriableDeleteError(error.code())) {
-                retriableKeys.put(error.key(), deleteObjectError);
-            } else {
-                failedKeys.put(error.key(), deleteObjectError);
-            }
+            retriableKeys.put(error.key(), deleteObjectError);
         }
-        logDeleteObjectErrors(retriableKeys, failedKeys);
-        if (!retriableKeys.isEmpty() || !failedKeys.isEmpty()) {
-            throw new DeleteObjectsException("Failed to delete objects", successKeys, retriableKeys, failedKeys);
+        logDeleteObjectErrors(retriableKeys, Map.of());
+        if (!retriableKeys.isEmpty()) {
+            throw new DeleteObjectsException("Failed to delete objects", successKeys, retriableKeys, Map.of());
         }
     }
 
@@ -486,12 +482,7 @@ public class AwsObjectStorage extends AbstractObjectStorage {
     }
 
     private boolean isRetriableDeleteError(DeleteObjectError error) {
-        return isRetriableStatus(error.statusCode())
-            || isRetriableDeleteError(error.code());
-    }
-
-    private boolean isRetriableDeleteError(String code) {
-        return code != null && RETRIABLE_DELETE_OBJECT_ERROR_CODES.contains(code);
+        return true;
     }
 
     private boolean isRetriableStatus(int statusCode) {
