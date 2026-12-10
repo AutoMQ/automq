@@ -1016,6 +1016,7 @@ project(':core') {
       implementation "commons-beanutils:commons-beanutils:${versions.beanutils}"
       implementation "org.bouncycastle:bcprov-jdk18on:${versions.bcprov}"
       implementation "commons-codec:commons-codec:${versions.commonsCodec}"
+      implementation "org.xerial.snappy:snappy-java:${versions.snappy}"
       implementation "org.apache.commons:commons-configuration2:${versions.commonsConfiguration2}"
       implementation "org.apache.httpcomponents.client5:httpclient5:${versions.httpclient5}"
       implementation "com.nimbusds:nimbus-jose-jwt:${versions.nimbusJoseJwt}"
@@ -2371,7 +2372,7 @@ project(':s3stream') {
     implementation 'org.aspectj:aspectjweaver:1.9.20.1'
     implementation 'com.github.jnr:jnr-posix:3.1.19'
     implementation 'com.yammer.metrics:metrics-core:2.2.0'
-    implementation 'commons-codec:commons-codec:1.17.0'
+    implementation "commons-codec:commons-codec:${versions.commonsCodec}"
     implementation 'org.hdrhistogram:HdrHistogram:2.2.2'
     implementation 'software.amazon.awssdk.crt:aws-crt:0.48.5'
     implementation "software.amazon.awssdk:aws-crt-client:${versions.awsSdk}"
@@ -2461,6 +2462,10 @@ project(':automq-metrics') {
   }
     
   dependencies {
+    constraints {
+      implementation "commons-codec:commons-codec:${versions.commonsCodec}"
+      implementation "org.apache.httpcomponents.client5:httpclient5:${versions.httpclient5}"
+    }
     // OpenTelemetry core dependencies
     api libs.opentelemetryJava8
     api libs.opentelemetryOshi
@@ -2514,7 +2519,7 @@ project(':automq-metrics') {
     implementation("io.opentelemetry.semconv:opentelemetry-semconv:1.25.0-alpha")
     implementation("io.opentelemetry.instrumentation:opentelemetry-runtime-telemetry-java8:2.6.0-alpha")
     implementation libs.protobuf
-    implementation('org.xerial.snappy:snappy-java:1.1.10.5')
+    implementation libs.snappy
   }
 
   clean.doFirst {
@@ -2534,6 +2539,10 @@ project(':automq-log-uploader') {
   }
 
   dependencies {
+    constraints {
+      implementation "commons-codec:commons-codec:${versions.commonsCodec}"
+      implementation "org.apache.httpcomponents.client5:httpclient5:${versions.httpclient5}"
+    }
     api project(':s3stream')
 
     implementation project(':clients')
@@ -2556,6 +2565,10 @@ project(':tools') {
   }
 
   dependencies {
+    constraints {
+      implementation "commons-codec:commons-codec:${versions.commonsCodec}"
+      implementation "org.apache.httpcomponents.client5:httpclient5:${versions.httpclient5}"
+    }
     implementation (project(':clients')){
       exclude group: 'org.slf4j', module: '*'
     }
@@ -3655,6 +3668,9 @@ project(':connect:runtime') {
   }
 
   dependencies {
+    constraints {
+      implementation "org.apache.httpcomponents.client5:httpclient5:${versions.httpclient5}"
+    }
     // connect-runtime is used in tests, use `api` for modules below for backwards compatibility even though
     // applications should generally not depend on `connect-runtime`
     api project(':connect:api')
@@ -3894,6 +3910,9 @@ project(':connect:mirror') {
   }
 
   dependencies {
+    constraints {
+      implementation "org.apache.httpcomponents.client5:httpclient5:${versions.httpclient5}"
+    }
     implementation project(':connect:api')
     implementation project(':connect:runtime')
     implementation project(':connect:mirror-client')
