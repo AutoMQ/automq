@@ -24,7 +24,7 @@ import java.util.{Optional, OptionalInt}
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.{CompletableFuture, ConcurrentHashMap}
-import java.util.function.Supplier
+import java.util.function.{BiConsumer, Predicate, Supplier}
 import com.yammer.metrics.core.Gauge
 import kafka.common.OffsetAndMetadata
 import kafka.coordinator.group.GroupMetadataManager.maybeConvertOffsetCommitError
@@ -849,16 +849,17 @@ class GroupMetadataManager(brokerId: Int,
   }
 
   // AutoMQ inject start
-  @volatile private var managedOffsetCleanup = Option.empty[(TopicPartition, java.util.function.Consumer[GroupMetadata])]
+  @volatile private var managedOffsetCleanup =
+    Option.empty[(TopicPartition, Predicate[OffsetAndMetadata], BiConsumer[String, OffsetAndMetadata])]
 
-  /** Protects a partition from expiration and invokes its cleanup callback under the group lock. */
-  def registerManagedOffsetCleanup(topicPartition: TopicPartition, cleanup: java.util.function.Consumer[GroupMetadata]): Unit = {
-    managedOffsetCleanup = Some((topicPartition, cleanup))
+  /** Registers a conditional deletion and a success notification for the regular cleanup cycle. */
+  def registerManagedOffsetCleanup(topicPartition: TopicPartition, shouldDelete: Predicate[OffsetAndMetadata],
+                                   onDeleted: BiConsumer[String, OffsetAndMetadata]): Unit = {
+    managedOffsetCleanup = Some((topicPartition, shouldDelete, onDeleted))
   }
 
-  /** Appends a tombstone and removes the cached offset only if the current committed value still matches. */
-  def deleteOffsetIf(group: GroupMetadata, topicPartition: TopicPartition,
-                     predicate: java.util.function.Predicate[OffsetAndMetadata]): Boolean = group.inLock {
+  private def deleteOffsetIf(group: GroupMetadata, topicPartition: TopicPartition,
+                             predicate: Predicate[OffsetAndMetadata]): Option[OffsetAndMetadata] = {
     group.offset(topicPartition) match {
       case Some(offset) if (groupMetadataCache.get(group.groupId) eq group) &&
         !group.hasPendingOffsetCommitsForTopicPartition(topicPartition) && predicate.test(offset) =>
@@ -872,10 +873,10 @@ class GroupMetadataManager(brokerId: Int,
             partition.appendRecordsToLeader(records, origin = AppendOrigin.COORDINATOR, requiredAcks = 1,
               requestLocal = RequestLocal.NoCaching)
             group.removeOffsets(Seq(topicPartition))
-            true
-          case _ => false
+            Some(offset)
+          case _ => None
         }
-      case _ => false
+      case _ => None
     }
   }
   // AutoMQ inject end
@@ -885,16 +886,19 @@ class GroupMetadataManager(brokerId: Int,
     val currentTimestamp = time.milliseconds()
     // AutoMQ inject start
     val managedCleanup = managedOffsetCleanup
-    val protectedPartition = managedCleanup.map(_._1)
     // AutoMQ inject end
     val numOffsetsRemoved = cleanupGroupMetadata(groupMetadataCache.values, RequestLocal.NoCaching,
       // AutoMQ inject start
       group => {
-        managedCleanup.foreach { case (topicPartition, cleanup) =>
-          if (group.offset(topicPartition).isDefined)
-            cleanup.accept(group)
+        managedCleanup.foreach { case (topicPartition, shouldDelete, onDeleted) =>
+          try {
+            deleteOffsetIf(group, topicPartition, shouldDelete).foreach(onDeleted.accept(group.groupId, _))
+          } catch {
+            case scala.util.control.NonFatal(error) =>
+              warn(s"Could not clean up managed offset $topicPartition for group ${group.groupId}", error)
+          }
         }
-        group.removeExpiredOffsets(currentTimestamp, config.offsetsRetentionMs, protectedPartition)
+        group.removeExpiredOffsets(currentTimestamp, config.offsetsRetentionMs)
       })
       // AutoMQ inject end
     offsetExpiredSensor.record(numOffsetsRemoved)
