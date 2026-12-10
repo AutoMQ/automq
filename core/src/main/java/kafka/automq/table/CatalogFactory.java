@@ -140,7 +140,7 @@ public class CatalogFactory {
         private String withTableBucket() {
             // table bucket config extension e.g.
             // automq.table.topic.catalog.warehouse=table bucket arn
-            return "software.amazon.s3tables.iceberg.S3TablesCatalog";
+            return GuardedS3TablesCatalog.class.getName();
         }
 
         private String withHive() {

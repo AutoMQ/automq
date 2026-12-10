@@ -26,6 +26,8 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 
+import java.util.function.BooleanSupplier;
+
 public class IcebergWriterFactory implements WriterFactory {
     private final TableIdentifier tableIdentifier;
     private final IcebergTableManager icebergTableManager;
@@ -35,15 +37,20 @@ public class IcebergWriterFactory implements WriterFactory {
 
     public IcebergWriterFactory(Catalog catalog, TableIdentifier tableIdentifier, RecordProcessorFactory recordProcessorFactory,
         WorkerConfig config, String topic, CatalogType catalogType) {
+        this(catalog, tableIdentifier, recordProcessorFactory, config, topic, catalogType, () -> false);
+    }
+
+    IcebergWriterFactory(Catalog catalog, TableIdentifier tableIdentifier, RecordProcessorFactory recordProcessorFactory,
+        WorkerConfig config, String topic, CatalogType catalogType, BooleanSupplier coordinatedCreation) {
         this.topic = topic;
         this.tableIdentifier = tableIdentifier;
-        this.icebergTableManager = new IcebergTableManager(catalog, tableIdentifier, config, catalogType);
+        this.icebergTableManager = new IcebergTableManager(catalog, tableIdentifier, config, catalogType, coordinatedCreation);
         this.recordProcessorFactory = recordProcessorFactory;
         this.config = config;
     }
 
     @Override
-    public Writer newWriter() {
+    public IcebergWriter newWriter() {
         return new IcebergWriter(icebergTableManager,
             recordProcessorFactory.create(config, topic), config);
     }

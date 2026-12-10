@@ -416,6 +416,31 @@ public class FeatureControlManagerTest {
         assertEquals(Optional.empty(), manager.finalizedFeatures(Long.MAX_VALUE).get("foo"));
     }
 
+    /** Finalization must wait for every broker and controller to support the new feature level. */
+    @Tag("S3Unit")
+    @Test
+    public void testCannotFinalizeCoordinatedCreationWithOlderNode() {
+        String featureName = AutoMQVersion.FEATURE_NAME;
+        var olderNode = Map.entry(5, Map.of(featureName,
+            VersionRange.of(AutoMQVersion.V0.featureLevel(), AutoMQVersion.V6.featureLevel())));
+        for (String role : List.of("Broker", "Controller")) {
+            boolean broker = "Broker".equals(role);
+            FeatureControlManager manager = new FeatureControlManager.Builder()
+                .setQuorumFeatures(features(featureName, AutoMQVersion.V0.featureLevel(), AutoMQVersion.V7.featureLevel()))
+                .setMetadataVersion(MetadataVersion.IBP_3_9_IV0)
+                .setClusterFeatureSupportDescriber(createFakeClusterFeatureSupportDescriber(
+                    broker ? List.of(olderNode) : emptyList(), broker ? emptyList() : List.of(olderNode)))
+                .build();
+            manager.replay(new FeatureLevelRecord().setName(featureName).setFeatureLevel(AutoMQVersion.V6.featureLevel()));
+            ControllerResult<Map<String, ApiError>> result = manager.updateFeatures(singletonMap(featureName, AutoMQVersion.V7.featureLevel()),
+                singletonMap(featureName, FeatureUpdate.UpgradeType.UPGRADE), false);
+            assertEquals(new ApiError(Errors.INVALID_UPDATE_VERSION,
+                "Invalid update version 8 for feature automq.version. " + role + " 5 only supports versions 1-7"),
+                result.response().get(featureName));
+            assertEquals(emptyList(), result.records());
+        }
+    }
+
     /**
      * Given finalized V6 metadata, both safe and unsafe direct downgrade requests to V5 are rejected.
      */

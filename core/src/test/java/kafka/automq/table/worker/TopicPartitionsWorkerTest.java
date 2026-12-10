@@ -27,6 +27,7 @@ import kafka.automq.table.events.CommitResponse;
 import kafka.automq.table.events.Errors;
 import kafka.automq.table.events.Event;
 import kafka.automq.table.events.WorkerOffset;
+import kafka.automq.table.process.DataError;
 import kafka.automq.table.process.ProcessingResult;
 import kafka.automq.table.process.RecordProcessor;
 import kafka.automq.table.process.RecordProcessorFactory;
@@ -36,7 +37,9 @@ import kafka.cluster.Partition;
 
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.record.MemoryRecords;
+import org.apache.kafka.server.record.ErrorsTolerance;
 import org.apache.kafka.storage.internals.log.FetchDataInfo;
+import org.apache.kafka.storage.internals.log.FetchIsolation;
 
 import com.automq.stream.utils.Threads;
 import com.automq.stream.utils.threads.EventLoop;
@@ -47,6 +50,7 @@ import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -67,6 +71,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -138,6 +143,52 @@ public class TopicPartitionsWorkerTest {
         eventLoops = new EventLoops(new EventLoop[] {eventLoop, new EventLoop("worker-test")});
         commitLimiter = new Semaphore(4);
         topicPartitionsWorker = new TopicPartitionsWorker(TOPIC, config, writerFactory, channel, eventLoop, eventLoops, flushExecutor, commitLimiter);
+    }
+
+    /** A worker advances its probe cursor past tolerated records and reports a schema without creating or writing the table. */
+    @Test
+    void schemaProbeScansAcrossFetchesWithoutStagingFiles() throws Exception {
+        when(config.errorsTolerance()).thenReturn(ErrorsTolerance.INVALID_DATA);
+        Partition p1 = partition(1, 3);
+        when(p1.isLeader()).thenReturn(true);
+        when(p1.log().get().readAsync(eq(0L), anyInt(), eq(FetchIsolation.TXN_COMMITTED), eq(true)))
+            .thenReturn(CompletableFuture.completedFuture(new FetchDataInfo(null, newMemoryRecord(0, 2))));
+        when(p1.log().get().readAsync(eq(2L), anyInt(), eq(FetchIsolation.TXN_COMMITTED), eq(true)))
+            .thenReturn(CompletableFuture.completedFuture(new FetchDataInfo(null, newMemoryRecord(2, 1))));
+
+        Schema schema = SchemaBuilder.record("Record").fields().requiredLong("id").endRecord();
+        GenericRecord record = new GenericData.Record(schema);
+        record.put("id", 1L);
+        RecordProcessor processor = mock(RecordProcessor.class);
+        when(processor.process(eq(1), any())).thenAnswer(invocation -> {
+            org.apache.kafka.common.record.Record input = invocation.getArgument(1);
+            return input.offset() < 2 ? new ProcessingResult(new DataError(DataError.ErrorType.DATA_ERROR, "bad record", null))
+                : new ProcessingResult(record, schema, "record", List.of("id"));
+        });
+        Catalog catalog = mock(Catalog.class);
+        TableIdentifier identifier = TableIdentifier.of("default", "orders");
+        IcebergTableManager manager = new IcebergTableManager(catalog, identifier, config, CatalogType.S3_TABLES, () -> true);
+        var probe = new PartitionSchemaProbe(() -> new IcebergWriter(manager, processor, config), config, eventLoop);
+        var worker = new kafka.automq.table.worker.TopicPartitionsWorker(TOPIC, config, writerFactory, channel, eventLoop, eventLoops,
+            flushExecutor, commitLimiter, probe);
+        eventLoop.submit(() -> worker.add(p1)).get();
+
+        List<WorkerOffset> offsets = List.of(new WorkerOffset(0, 1, 0), new WorkerOffset(1, 3, 0));
+        for (int round = 0; round < 3; round++) {
+            CommitRequest request = new CommitRequest(UUID.randomUUID(), TOPIC, CommitRequest.NOOP_SPEC_ID, offsets, true);
+            CompletableFuture.supplyAsync(() -> worker.commit(request), eventLoop).thenCompose(response -> response).get();
+        }
+
+        List<CommitResponse> responses = commitResponses(3);
+        assertRetry(responses.get(0), List.of(new WorkerOffset(1, 3, 0)));
+        for (CommitResponse response : responses.subList(1, 3)) {
+            assertEquals(List.of(new WorkerOffset(1, 3, 2)), response.nextOffsets());
+            assertEquals(Set.of("id"), SchemaParser.fromJson(response.proposedSchema()).identifierFieldNames());
+            assertTrue(response.dataFiles().isEmpty());
+            assertTrue(response.deleteFiles().isEmpty());
+        }
+        verify(writerFactory, never()).newWriter();
+        verify(catalog, never()).loadTable(any());
     }
 
     @Test

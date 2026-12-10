@@ -88,6 +88,19 @@ public class IcebergTableManagerTest {
         assertEquals(table, manager.getTableOrCreate(schema));
     }
 
+    /** A coordinated S3 Tables worker loads an existing table and leaves missing tables to partition 0. */
+    @Test
+    void coordinatedWorkerDoesNotCreateTable() {
+        TableIdentifier id = randomTableId();
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
+        IcebergTableManager manager = new IcebergTableManager(catalog, id, mock(WorkerConfig.class), CatalogType.S3_TABLES, () -> true);
+        assertThrows(NoSuchTableException.class, () -> manager.getTableOrCreate(schema, 0));
+        assertFalse(catalog.tableExists(id));
+
+        Table expected = catalog.createTable(id, schema);
+        assertEquals(expected.uuid(), manager.getTableOrCreate(schema).uuid());
+    }
+
     /**
      * A UUID mismatch skips schema retries and requires replay with the current catalog table and spec.
      */

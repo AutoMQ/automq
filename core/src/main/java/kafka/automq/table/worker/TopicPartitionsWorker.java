@@ -110,9 +110,16 @@ class TopicPartitionsWorker {
     private final ExecutorService flushExecutors;
     private final Channel channel;
     private final WriterFactory writerFactory;
+    private final PartitionSchemaProbe schemaProbe;
 
     public TopicPartitionsWorker(String topic, WorkerConfig config, WriterFactory writerFactory, Channel channel,
         EventLoop eventLoop, EventLoops eventLoops, ExecutorService flushExecutors, Semaphore commitLimiter) {
+        this(topic, config, writerFactory, channel, eventLoop, eventLoops, flushExecutors, commitLimiter, null);
+    }
+
+    TopicPartitionsWorker(String topic, WorkerConfig config, WriterFactory writerFactory, Channel channel, EventLoop eventLoop,
+        EventLoops eventLoops, ExecutorService flushExecutors, Semaphore commitLimiter, PartitionSchemaProbe schemaProbe) {
+        this.schemaProbe = schemaProbe;
         this.topic = topic;
         this.name = topic;
         this.config = config;
@@ -566,6 +573,17 @@ class TopicPartitionsWorker {
                 transitionTo(Status.IDLE);
                 return;
             }
+            if (requestWrapper.request.schemaOnly()) {
+                probeSchema(requestWrapper);
+            } else {
+                if (schemaProbe != null) {
+                    schemaProbe.reset();
+                }
+                writeCommit(requestWrapper);
+            }
+        }
+
+        private void writeCommit(RequestWrapper requestWrapper) throws IOException {
             CommitRequest request = requestWrapper.request;
             boolean replay = writerFactory.needsTableReplay();
             if (replay) {
@@ -601,6 +619,30 @@ class TopicPartitionsWorker {
                     advanceSync.fastNextSync.set(true);
                 }
             }, eventLoop);
+        }
+
+        private void probeSchema(RequestWrapper wrapper) {
+            if (schemaProbe == null) {
+                transitionTo(Status.IDLE);
+                wrapper.cf.complete(null);
+                return;
+            }
+            config.refresh();
+            writers.clear();
+            writerFactory.reset();
+            lastCommitRequestOffsets = Collections.emptyList();
+            schemaProbe.run(wrapper.request, partitions).thenComposeAsync(response ->
+                channel.asyncSend(topic, new Event(System.currentTimeMillis(), EventType.COMMIT_RESPONSE, response)), eventLoop)
+                .whenCompleteAsync((ignored, error) -> {
+                    transitionTo(Status.IDLE);
+                    if (error == null) {
+                        wrapper.cf.complete(null);
+                    } else {
+                        LOGGER.warn("[TABLE_SCHEMA_PROBE_RESPONSE_FAIL],{}", topic, error);
+                        wrapper.cf.completeExceptionally(error);
+                    }
+                    run();
+                }, eventLoop);
         }
 
         private Map<Integer, Long> startOffsets(List<WorkerOffset> requestedOffsets, boolean replay) {
@@ -675,7 +717,7 @@ class TopicPartitionsWorker {
                 return null;
             }
             RequestWrapper wrapper = new RequestWrapper(new CommitRequest(request.commitId(), request.topic(), request.specId(),
-                requestCommitPartitions), requestWrapper.cf, requestWrapper.timestamp);
+                requestCommitPartitions, request.schemaOnly()), requestWrapper.cf, requestWrapper.timestamp);
             if (System.currentTimeMillis() - wrapper.timestamp >= TimeUnit.SECONDS.toMillis(30)) {
                 LOGGER.warn("[DROP_EXPIRED_COMMIT_REQUEST],{}", wrapper.request.commitId());
                 starving = true;

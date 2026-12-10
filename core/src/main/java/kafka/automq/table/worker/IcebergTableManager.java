@@ -21,6 +21,7 @@ package kafka.automq.table.worker;
 
 import kafka.automq.table.CatalogType;
 import kafka.automq.table.utils.PartitionUtil;
+import kafka.automq.table.utils.TableCreation;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -30,10 +31,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.UpdateSchema;
 import org.apache.iceberg.catalog.Catalog;
-import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
-import org.apache.iceberg.exceptions.AlreadyExistsException;
-import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
@@ -43,11 +41,10 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 public class IcebergTableManager {
@@ -56,6 +53,7 @@ public class IcebergTableManager {
     private final TableIdentifier tableId;
     private final WorkerConfig config;
     private final CatalogType catalogType;
+    private final BooleanSupplier coordinatedCreation;
     private volatile Table table;
     private volatile PartitionSpec partitionSpec;
     // Set by a write task and cleared by the worker after it sends the replay response.
@@ -66,10 +64,16 @@ public class IcebergTableManager {
     }
 
     IcebergTableManager(Catalog catalog, TableIdentifier tableId, WorkerConfig config, CatalogType catalogType) {
+        this(catalog, tableId, config, catalogType, () -> false);
+    }
+
+    IcebergTableManager(Catalog catalog, TableIdentifier tableId, WorkerConfig config, CatalogType catalogType,
+        BooleanSupplier coordinatedCreation) {
         this.catalog = catalog;
         this.tableId = tableId;
         this.config = config;
         this.catalogType = catalogType;
+        this.coordinatedCreation = coordinatedCreation;
     }
 
     public Table getTableOrCreate(Schema schema) {
@@ -95,44 +99,11 @@ public class IcebergTableManager {
                 try {
                     result.set(catalog.loadTable(tableId));
                 } catch (NoSuchTableException e) {
-                    if (catalog instanceof SupportsNamespaces) {
-                        SupportsNamespaces namespaceCatalog = (SupportsNamespaces) catalog;
-                        try {
-                            namespaceCatalog.loadNamespaceMetadata(tableId.namespace());
-                        } catch (NoSuchNamespaceException e2) {
-                            LOGGER.info("Namespace {} does not exist, creating", tableId.namespace());
-                            try {
-                                ((SupportsNamespaces) catalog).createNamespace(tableId.namespace());
-                            } catch (AlreadyExistsException e3) {
-                                LOGGER.info("Namespace {} already exists", tableId.namespace());
-                            }
-                        }
+                    if (coordinatedCreation.getAsBoolean()) {
+                        throw e;
                     }
-                    try {
-                        PartitionSpec spec = PartitionUtil.buildPartitionSpec(config.partitionBy(), schema);
-                        Map<String, String> options = new HashMap<>();
-                        List<String> properties = config.icebergAutoCreateProperties();
-                        if (properties != null) {
-                            for (String prop : properties) {
-                                int index = prop.indexOf('=');
-                                if (index > 0) {
-                                    String key = prop.substring(0, index).trim();
-                                    String value = prop.substring(index + 1).trim();
-                                    options.put(key, value);
-                                }
-                            }
-                        }
-                        LOGGER.info("Table {} does not exist, create with schema={}, partition={}", tableId, schema, spec);
-                        String location = config.location();
-                        if (StringUtils.isBlank(location)) {
-                            result.set(catalog.createTable(tableId, schema, spec, options));
-                        } else {
-                            result.set(catalog.createTable(tableId, schema, spec, location, options));
-                        }
-                    } catch (AlreadyExistsException e1) {
-                        LOGGER.info("Table {} already exists", tableId);
-                        result.set(catalog.loadTable(tableId));
-                    }
+                    PartitionSpec spec = PartitionUtil.buildPartitionSpec(config.partitionBy(), schema);
+                    result.set(TableCreation.create(catalog, tableId, schema, spec, config.location(), config.icebergAutoCreateProperties()));
                 }
             });
         return result.get();

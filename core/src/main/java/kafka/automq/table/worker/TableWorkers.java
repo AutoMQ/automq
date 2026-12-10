@@ -44,12 +44,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
+import java.util.function.BooleanSupplier;
 
 public class TableWorkers {
     private static final Logger LOGGER = LoggerFactory.getLogger(TableWorkers.class);
     public static final ScheduledExecutorService SCHEDULER = Threads.newSingleThreadScheduledExecutor("table-workers", true, LOGGER);
     private final Catalog catalog;
     private final CatalogType catalogType;
+    private final BooleanSupplier coordinatedCreation;
     private final Channel channel;
     private final Channel.SubChannel subChannel;
     private final EventLoopWorker[] workers;
@@ -62,8 +64,10 @@ public class TableWorkers {
     private volatile boolean closed = false;
 
 
-    public TableWorkers(Catalog catalog, Channel channel, KafkaConfig config, CatalogType catalogType) {
+    /** Starts local partition workers using the cluster's finalized creation mode. */
+    public TableWorkers(Catalog catalog, Channel channel, KafkaConfig config, CatalogType catalogType, BooleanSupplier coordinatedCreation) {
         this.catalog = catalog;
+        this.coordinatedCreation = coordinatedCreation;
         this.catalogType = catalogType;
         this.channel = channel;
         this.subChannel = channel.subscribeControl();
@@ -116,9 +120,12 @@ public class TableWorkers {
                     if (worker == null) {
                         WorkerConfig config = new WorkerConfig(partition);
                         IcebergWriterFactory writerFactory = new IcebergWriterFactory(catalog,
-                            TableIdentifierUtil.of(config.namespace(), partition.topic()), recordProcessorFactory, config, partition.topic(), catalogType);
+                            TableIdentifierUtil.of(config.namespace(), partition.topic()), recordProcessorFactory, config, partition.topic(),
+                            catalogType, coordinatedCreation);
+                        PartitionSchemaProbe probe = catalogType == CatalogType.S3_TABLES
+                            ? new PartitionSchemaProbe(writerFactory::newWriter, config, eventLoop) : null;
                         worker = new TopicPartitionsWorker(partition.topic(), config,
-                            writerFactory, channel, eventLoop, eventLoops, flushExecutor, commitLimiter);
+                            writerFactory, channel, eventLoop, eventLoops, flushExecutor, commitLimiter, probe);
                     }
                     worker.add(partition);
                     return worker;
