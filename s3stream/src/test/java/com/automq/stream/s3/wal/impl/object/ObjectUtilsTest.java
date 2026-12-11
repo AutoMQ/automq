@@ -23,14 +23,20 @@ import com.automq.stream.s3.operator.ObjectStorage;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Stream;
 
 import static com.automq.stream.s3.wal.impl.object.ObjectUtils.DATA_FILE_ALIGN_SIZE;
 import static com.automq.stream.s3.wal.impl.object.ObjectUtils.genShardedObjectPathV1;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
-/** Protects the deterministic shard layout and the parser's compatibility with older keys. */
+/** Protects WAL object layout compatibility and epoch precedence during recovery. */
 @Tag("S3Unit")
 public class ObjectUtilsTest {
     /** Shards rotate at 64 MiB boundaries, wrap after all 256 prefixes, and precede the epoch. */
@@ -64,6 +70,64 @@ public class ObjectUtilsTest {
         assertEquals(2 * DATA_FILE_ALIGN_SIZE, objects.get(2).startOffset());
         assertEquals(3 * DATA_FILE_ALIGN_SIZE, objects.get(2).endOffset());
         assertEquals(7, objects.get(2).bucketId());
+    }
+
+    /** Given epoch-ordered objects, each takeover removes all superseded old tails and preserves the valid prefix. */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("overlapCases")
+    public void testSkipOverlapObjects(String scenario, List<WALObject> objects,
+        List<WALObject> expectedOverlaps, List<WALObject> expectedRetained) {
+        List<WALObject> result = new ArrayList<>(objects);
+        List<WALObject> overlaps = ObjectUtils.skipOverlapObjects(result);
+
+        assertEquals(expectedRetained, result, scenario);
+        assertEquals(expectedOverlaps.size(), overlaps.size(), scenario);
+        assertEquals(Set.copyOf(expectedOverlaps), Set.copyOf(overlaps), scenario);
+    }
+
+    private static Stream<Arguments> overlapCases() {
+        WALObject oldPrefix = walObject(1, 0, 10);
+        WALObject oldTail1 = walObject(1, 10, 20);
+        WALObject oldTail2 = walObject(1, 20, 30);
+        WALObject newPrefix = walObject(2, 10, 20);
+        WALObject newTail1 = walObject(2, 20, 30);
+        WALObject newTail2 = walObject(2, 30, 40);
+        WALObject latest = walObject(3, 20, 30);
+        WALObject earlierLatest = walObject(3, 10, 20);
+        WALObject replacement = walObject(2, 0, 10);
+        List<WALObject> sameEpoch = List.of(oldPrefix, oldTail1, oldTail2);
+        List<WALObject> sameEpochOverlap = List.of(walObject(1, 0, 20), walObject(1, 10, 30));
+        List<WALObject> adjacentEpochs = List.of(oldPrefix, newPrefix, latest);
+        List<WALObject> discontinuousEpochs = List.of(oldPrefix, newTail1);
+
+        return Stream.of(
+            Arguments.of("empty", List.of(), List.of(), List.of()),
+            Arguments.of("single object", List.of(oldPrefix), List.of(), List.of(oldPrefix)),
+            Arguments.of("same epoch", sameEpoch, List.of(), sameEpoch),
+            Arguments.of("same epoch overlap is preserved", sameEpochOverlap, List.of(), sameEpochOverlap),
+            Arguments.of("adjacent epochs", adjacentEpochs, List.of(), adjacentEpochs),
+            Arguments.of("discontinuous epochs", discontinuousEpochs, List.of(), discontinuousEpochs),
+            Arguments.of("single overlapping tail",
+                List.of(oldPrefix, oldTail1, newPrefix),
+                List.of(oldTail1), List.of(oldPrefix, newPrefix)),
+            Arguments.of("multiple overlapping tails",
+                List.of(oldPrefix, oldTail1, oldTail2, newPrefix, newTail1, newTail2),
+                List.of(oldTail1, oldTail2), List.of(oldPrefix, newPrefix, newTail1, newTail2)),
+            Arguments.of("takeover replaces all old objects",
+                List.of(oldPrefix, oldTail1, replacement),
+                List.of(oldPrefix, oldTail1), List.of(replacement)),
+            Arguments.of("repeated takeovers preserve the valid prefix",
+                List.of(oldPrefix, oldTail1, oldTail2, newPrefix, newTail1, newTail2, latest),
+                List.of(oldTail1, oldTail2, newTail1, newTail2), List.of(oldPrefix, newPrefix, latest)),
+            Arguments.of("takeover supersedes multiple earlier epochs",
+                List.of(oldPrefix, oldTail1, newTail1, earlierLatest),
+                List.of(oldTail1, newTail1), List.of(oldPrefix, earlierLatest))
+        );
+    }
+
+    private static WALObject walObject(long epoch, long startOffset, long endOffset) {
+        String path = epoch + "/wal/" + startOffset + "-" + endOffset;
+        return new WALObject((short) 0, path, epoch, startOffset, endOffset, endOffset - startOffset);
     }
 
     private static void assertShard(String prefix, long objectIndex, String shard) {
