@@ -50,9 +50,14 @@ public class MemoryObjectStorage extends AbstractObjectStorage {
     private final short bucketId;
 
     public MemoryObjectStorage(boolean manualMergeRead, short bucketId) {
+        this(manualMergeRead, bucketId, ReadExecutionContext.SHARED);
+    }
+
+    /** Creates in-memory storage using the same read execution context selection as S3 clients. */
+    MemoryObjectStorage(boolean manualMergeRead, short bucketId, ReadExecutionContext readExecutionContext) {
         super(BucketURI.parse(bucketId + "@s3://b"),
             new RecordTestNetworkBandwidthLimiter(), new RecordTestNetworkBandwidthLimiter(),
-            50, 0, true, false, manualMergeRead, "memory");
+            50, 0, true, false, manualMergeRead, "memory", readExecutionContext);
         this.bucketId = bucketId;
     }
 

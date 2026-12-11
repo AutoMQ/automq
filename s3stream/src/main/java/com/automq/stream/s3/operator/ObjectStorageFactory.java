@@ -26,6 +26,7 @@ import org.apache.commons.lang3.StringUtils;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
@@ -51,8 +52,10 @@ public class ObjectStorageFactory {
                     .readWriteIsolate(builder.readWriteIsolate)
                     .checkS3ApiModel(builder.checkS3ApiModel)
                     .threadPrefix(builder.threadPrefix)
+                    .readExecutionContext(builder.readExecutionContext)
                     .build())
-            .registerProtocolHandler("mem", builder -> new MemoryObjectStorage(builder.bucket.bucketId()))
+            .registerProtocolHandler("mem", builder -> new MemoryObjectStorage(false, builder.bucket.bucketId(),
+                builder.readExecutionContext))
             .registerProtocolHandler("file", builder ->
                 LocalFileObjectStorage.builder()
                     .bucket(builder.bucket)
@@ -97,6 +100,7 @@ public class ObjectStorageFactory {
         private boolean readWriteIsolate;
         private boolean checkS3ApiModel = false;
         private String threadPrefix = "";
+        private ReadExecutionContext readExecutionContext = ReadExecutionContext.SHARED;
         private final Map<String, Object> extensions = new HashMap<>();
 
         Builder bucket(BucketURI bucketURI) {
@@ -175,6 +179,17 @@ public class ObjectStorageFactory {
 
         public String threadPrefix() {
             return threadPrefix;
+        }
+
+        /** Selects process-owned batching, timer and callback threads for this client's reads. */
+        public Builder readExecutionContext(ReadExecutionContext readExecutionContext) {
+            this.readExecutionContext = Objects.requireNonNull(readExecutionContext);
+            return this;
+        }
+
+        /** Returns the context to propagate when a protocol handler builds child storage clients. */
+        public ReadExecutionContext readExecutionContext() {
+            return readExecutionContext;
         }
 
         public Builder extension(String key, Object value) {

@@ -58,6 +58,7 @@ import com.automq.stream.s3.network.NetworkBandwidthLimiter;
 import com.automq.stream.s3.objects.ObjectManager;
 import com.automq.stream.s3.operator.ObjectStorage;
 import com.automq.stream.s3.operator.ObjectStorageFactory;
+import com.automq.stream.s3.operator.ReadExecutionContext;
 import com.automq.stream.s3.streams.StreamManager;
 import com.automq.stream.s3.wal.DefaultWalHandle;
 import com.automq.stream.s3.wal.WalFactory;
@@ -199,6 +200,7 @@ public class DefaultS3Client implements Client {
             .buckets(config.dataBuckets())
             .tagging(config.objectTagging())
             .extension(EXTENSION_TYPE_KEY, EXTENSION_TYPE_MAIN)
+            .readExecutionContext(ReadExecutionContext.BLOCK_CACHE)
             .readWriteIsolate(true)
             .inboundLimiter(networkInboundLimiter)
             .outboundLimiter(networkOutboundLimiter)
