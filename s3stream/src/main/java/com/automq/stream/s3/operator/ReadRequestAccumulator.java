@@ -23,7 +23,6 @@ import com.automq.stream.s3.metrics.operations.S3ReadPurpose;
 import com.automq.stream.s3.metrics.operations.S3RequestSource;
 import com.automq.stream.s3.operator.ObjectStorage.ReadOptions;
 import com.automq.stream.utils.ThreadUtils;
-import com.automq.stream.utils.Threads;
 import com.automq.stream.utils.threads.EventLoop;
 
 import org.slf4j.Logger;
@@ -49,21 +48,21 @@ import io.netty.buffer.CompositeByteBuf;
 import io.netty.buffer.Unpooled;
 
 /**
- * Owns per-storage batching and routing on a shared daemon EventLoop. Blocking GET
+ * Owns per-storage batching and routing on its workload's daemon EventLoop. Blocking GET
  * submission and concurrency quota belong to the nonblocking storage reader. Caller futures complete
- * on a shared single-thread callback executor. User callbacks must offload blocking work.
- * Timer callbacks only enqueue events. Neither the shared EventLoop nor the supplied scheduler
+ * on the workload's single-thread callback executor. User callbacks must offload blocking work.
+ * Timer callbacks only enqueue events. Neither the workload's EventLoop nor the supplied scheduler
  * is owned here; closing one accumulator leaves them available to other storage clients.
  * Each merged read synchronizes its own progress, attachment and terminal state. Progress listeners
  * retain chunk slices synchronously; caller delivery remains asynchronous.
  */
 final class ReadRequestAccumulator {
-    static final EventLoop EVENT_LOOP = new EventLoop("s3-read-event-loop", true);
-    static final Executor CALLBACK_EXECUTOR = Executors.newSingleThreadExecutor(
-        ThreadUtils.createThreadFactory("s3-read-callback", true));
+    static final EventLoop EVENT_LOOP = ReadExecutionContext.SHARED.eventLoop();
+    static final Executor CALLBACK_EXECUTOR = ReadExecutionContext.SHARED.callbacks();
     private static final Executor CLOSE_EXECUTOR = Executors.newCachedThreadPool(
         ThreadUtils.createThreadFactory("s3-read-close", true));
     private final ScheduledExecutorService scheduler;
+    private final EventLoop eventLoop;
     private final LongSupplier nanoTime;
     private final ReadMergePlanner planner;
     private final boolean autoFlushEnabled;
@@ -77,12 +76,25 @@ final class ReadRequestAccumulator {
     private boolean closed;
 
     ReadRequestAccumulator(float maxSparsity, boolean autoFlushEnabled, Reader reader, Logger logger) {
-        this(Threads.COMMON_SCHEDULER, System::nanoTime, maxSparsity, autoFlushEnabled, reader, CALLBACK_EXECUTOR, logger);
+        this(maxSparsity, autoFlushEnabled, reader, ReadExecutionContext.SHARED, logger);
+    }
+
+    ReadRequestAccumulator(float maxSparsity, boolean autoFlushEnabled, Reader reader,
+        ReadExecutionContext context, Logger logger) {
+        this(context.scheduler(), System::nanoTime, maxSparsity, autoFlushEnabled, reader,
+            context.eventLoop(), context.callbacks(), logger);
     }
 
     ReadRequestAccumulator(ScheduledExecutorService scheduler, LongSupplier nanoTime,
         float maxSparsity, boolean autoFlushEnabled, Reader reader, Executor completionDispatcher, Logger logger) {
+        this(scheduler, nanoTime, maxSparsity, autoFlushEnabled, reader, EVENT_LOOP, completionDispatcher, logger);
+    }
+
+    private ReadRequestAccumulator(ScheduledExecutorService scheduler, LongSupplier nanoTime,
+        float maxSparsity, boolean autoFlushEnabled, Reader reader, EventLoop eventLoop,
+        Executor completionDispatcher, Logger logger) {
         this.scheduler = scheduler;
+        this.eventLoop = eventLoop;
         this.nanoTime = nanoTime;
         this.autoFlushEnabled = autoFlushEnabled;
         this.reader = reader;
@@ -90,7 +102,7 @@ final class ReadRequestAccumulator {
         this.logger = logger;
         this.planner = new ReadMergePlanner(maxSparsity,
             (tasks, sparsity) -> new MergedReadTask(tasks, sparsity, this.reader, this.logger,
-                completionDispatcher, task -> EVENT_LOOP.execute(() -> {
+                completionDispatcher, task -> eventLoop.execute(() -> {
                     List<MergedReadTask> reads = inflight.get(task.objectPath);
                     if (reads != null) {
                         reads.remove(task);
@@ -113,7 +125,7 @@ final class ReadRequestAccumulator {
             bypass.run();
             return;
         }
-        EVENT_LOOP.execute(() -> {
+        eventLoop.execute(() -> {
             if (closed) {
                 bypass.run();
                 return;
@@ -134,8 +146,8 @@ final class ReadRequestAccumulator {
      * The returned future does not wait for permits or physical GET completion.
      */
     public CompletableFuture<Void> flush() {
-        // Complete control futures off the shared loop, including when planning fails.
-        return EVENT_LOOP.submit(() -> new ArrayList<>(pending.values()).forEach(PendingBatch::close))
+        // Complete control futures off the dispatch loop, including when planning fails.
+        return eventLoop.submit(() -> new ArrayList<>(pending.values()).forEach(PendingBatch::close))
             .whenCompleteAsync((ignored, error) -> { });
     }
 
@@ -149,13 +161,13 @@ final class ReadRequestAccumulator {
         if (!closeStarted.compareAndSet(false, true)) {
             return closeFuture;
         }
-        EVENT_LOOP.submit(() -> {
+        eventLoop.submit(() -> {
             closed = true;
             List<MergedReadTask> active = inflight.values().stream().flatMap(List::stream).toList();
             // Storage admission is already closed, so pending reads can be handed directly to it.
             new ArrayList<>(pending.values()).forEach(PendingBatch::close);
             active.forEach(MergedReadTask::close);
-        }).thenCompose(ignored -> EVENT_LOOP.submit(() -> { }))
+        }).thenCompose(ignored -> eventLoop.submit(() -> { }))
             // A read callback may synchronously wait for close; do not complete on its executor.
             .whenCompleteAsync((ignored, error) -> {
                 if (error == null) {
@@ -199,7 +211,7 @@ final class ReadRequestAccumulator {
         }
 
         private void schedule(long delay) {
-            timer = scheduler.schedule(() -> EVENT_LOOP.execute(this::onTimer), delay, TimeUnit.NANOSECONDS);
+            timer = scheduler.schedule(() -> eventLoop.execute(this::onTimer), delay, TimeUnit.NANOSECONDS);
         }
 
         private void onTimer() {

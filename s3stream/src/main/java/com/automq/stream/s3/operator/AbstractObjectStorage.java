@@ -146,6 +146,21 @@ public abstract class AbstractObjectStorage implements ObjectStorage {
         boolean checkS3ApiMode,
         boolean manualMergeRead,
         String threadPrefix) {
+        this(bucketURI, networkInboundBandwidthLimiter, networkOutboundBandwidthLimiter, maxObjectStorageConcurrency,
+            currentIndex, readWriteIsolate, checkS3ApiMode, manualMergeRead, threadPrefix, ReadExecutionContext.SHARED);
+    }
+
+    protected AbstractObjectStorage(
+        BucketURI bucketURI,
+        NetworkBandwidthLimiter networkInboundBandwidthLimiter,
+        NetworkBandwidthLimiter networkOutboundBandwidthLimiter,
+        int maxObjectStorageConcurrency,
+        int currentIndex,
+        boolean readWriteIsolate,
+        boolean checkS3ApiMode,
+        boolean manualMergeRead,
+        String threadPrefix,
+        ReadExecutionContext readExecutionContext) {
         this.threadPrefix = threadPrefix;
         this.logger = new LogContext(String.format("[ObjectStorage-%s-%s] ", threadPrefix, currentIndex)).logger(AbstractObjectStorage.class);
         this.bucketURI = bucketURI;
@@ -168,7 +183,7 @@ public abstract class AbstractObjectStorage implements ObjectStorage {
 
         readExecutor = Executors.newSingleThreadExecutor(ThreadUtils.createThreadFactory(prefix + "s3-read-executor", true));
         readAccumulator = new ReadRequestAccumulator(Utils.getMaxMergeReadSparsityRate(),
-            !manualMergeRead, this::rangeRead0, logger);
+            !manualMergeRead, this::rangeRead0, readExecutionContext, logger);
         ObjectStorageMetrics.registerInflightReadQuota(currentIndex, inflightReadLimiter::availablePermits);
         ObjectStorageMetrics.registerInflightWriteQuota(currentIndex, inflightWriteLimiter::availablePermits);
 
@@ -191,6 +206,18 @@ public abstract class AbstractObjectStorage implements ObjectStorage {
         String threadPrefix) {
         this(bucketURI, networkInboundBandwidthLimiter, networkOutboundBandwidthLimiter, getMaxObjectStorageConcurrency(),
             INDEX.incrementAndGet(), readWriteIsolate, checkS3ApiMode, false, threadPrefix);
+    }
+
+    /** Creates storage borrowing the process-owned threads selected for its read workload. */
+    protected AbstractObjectStorage(BucketURI bucketURI,
+        NetworkBandwidthLimiter networkInboundBandwidthLimiter,
+        NetworkBandwidthLimiter networkOutboundBandwidthLimiter,
+        boolean readWriteIsolate,
+        boolean checkS3ApiMode,
+        String threadPrefix,
+        ReadExecutionContext readExecutionContext) {
+        this(bucketURI, networkInboundBandwidthLimiter, networkOutboundBandwidthLimiter, getMaxObjectStorageConcurrency(),
+            INDEX.incrementAndGet(), readWriteIsolate, checkS3ApiMode, false, threadPrefix, readExecutionContext);
     }
 
     @Override
