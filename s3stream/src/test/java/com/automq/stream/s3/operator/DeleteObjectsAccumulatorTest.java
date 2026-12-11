@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentSkipListSet;
@@ -40,6 +41,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -51,7 +53,13 @@ import static com.automq.stream.s3.operator.DeleteObjectsAccumulator.LOGGER;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 @Tag("S3Unit")
 public class DeleteObjectsAccumulatorTest {
@@ -325,6 +333,104 @@ public class DeleteObjectsAccumulatorTest {
     }
 
     @Test
+    void testMixedRetryFailurePreservesOrdinaryExceptionForAllRetriableKeys() {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        doAnswer(invocation -> {
+            invocation.<Runnable>getArgument(0).run();
+            return null;
+        }).when(scheduler).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
+
+        AtomicInteger attempts = new AtomicInteger();
+        DeleteObjectsAccumulator accumulator = new DeleteObjectsAccumulator(10, 10, scheduler, keys -> {
+            if (attempts.incrementAndGet() == 1) {
+                return CompletableFuture.failedFuture(new DeleteObjectsException(
+                    "mixed failure", Set.of(),
+                    Map.of("retry-key", new DeleteObjectError("SlowDown", 503, "slow down")),
+                    Map.of("failed-key", new DeleteObjectError("AccessDenied", 403, "denied"))));
+            }
+            return CompletableFuture.failedFuture(new RuntimeException("network failure"));
+        });
+        CompletableFuture<Void> cf = new CompletableFuture<>();
+
+        accumulator.batchDeleteObjects(List.of(
+            new ObjectStorage.ObjectPath((short) 0, "retry-key"),
+            new ObjectStorage.ObjectPath((short) 0, "failed-key")
+        ), cf);
+
+        CompletionException completionException = org.junit.jupiter.api.Assertions.assertThrows(
+            CompletionException.class, cf::join);
+        DeleteObjectsException deleteException = assertInstanceOf(DeleteObjectsException.class,
+            completionException.getCause());
+        assertEquals(Set.of("retry-key", "failed-key"), deleteException.getFailedKeyErrors().keySet());
+        assertEquals("RuntimeException", deleteException.getFailedKeyErrors().get("retry-key").code());
+    }
+
+    @Test
+    void testMergedBatchDoesNotFailSuccessfulRequestAtRetryLimit() {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        doAnswer(invocation -> {
+            invocation.<Runnable>getArgument(0).run();
+            return null;
+        }).when(scheduler).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
+
+        DeleteObjectsAccumulator accumulator = new DeleteObjectsAccumulator(10, 10, scheduler,
+            keys -> CompletableFuture.completedFuture(null));
+        CompletableFuture<Void> successfulFuture = new CompletableFuture<>();
+        CompletableFuture<Void> retriableFuture = new CompletableFuture<>();
+        accumulator.handleDeleteObjectsException(List.of(
+            new DeleteObjectsAccumulator.PendingDeleteRequest(
+                List.of(new ObjectStorage.ObjectPath((short) 0, "successful-key")), successfulFuture, 5),
+            new DeleteObjectsAccumulator.PendingDeleteRequest(
+                List.of(new ObjectStorage.ObjectPath((short) 0, "retriable-key")), retriableFuture)),
+            new DeleteObjectsException(
+                "rate limited", Set.of("successful-key"),
+                Map.of("retriable-key", new DeleteObjectError("429", -1, "TooManyRequests")),
+                Map.of()));
+
+        assertTrue(successfulFuture.isDone());
+        assertFalse(successfulFuture.isCompletedExceptionally());
+        retriableFuture.join();
+    }
+
+    @Test
+    void testRetriableKeysContinueAfterFiveRetriesUntilSuccess() {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        doAnswer(invocation -> {
+            invocation.<Runnable>getArgument(0).run();
+            return null;
+        }).when(scheduler).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
+
+        AtomicInteger attempts = new AtomicInteger();
+        DeleteObjectsAccumulator accumulator = new DeleteObjectsAccumulator(10, 10, scheduler, keys -> {
+            if (attempts.incrementAndGet() <= 6) {
+                return CompletableFuture.failedFuture(new DeleteObjectsException(
+                    "rate limited", Set.of(), Map.of("key", new DeleteObjectError("429", -1, "TooManyRequests")),
+                    Map.of()));
+            }
+            return CompletableFuture.completedFuture(null);
+        });
+        CompletableFuture<Void> cf = new CompletableFuture<>();
+
+        accumulator.batchDeleteObjects(List.of(new ObjectStorage.ObjectPath((short) 0, "key")), cf);
+
+        assertTrue(cf.isDone());
+        assertFalse(cf.isCompletedExceptionally());
+        assertEquals(7, attempts.get());
+    }
+
+    @Test
+    void testRetryDelayUsesJitter() {
+        DeleteObjectsAccumulator accumulator = new DeleteObjectsAccumulator(keys -> CompletableFuture.completedFuture(null));
+        Set<Long> delays = new HashSet<>();
+        for (int i = 0; i < 1000; i++) {
+            long delay = accumulator.retryDelayMs(1);
+            assertTrue(delay >= 800 && delay <= 1200);
+            delays.add(delay);
+        }
+        assertTrue(delays.size() > 1);
+    }
+
+    @Test
     void testHighTrafficBatchDelete() {
         AtomicInteger totalDeleteObjectNumber = new AtomicInteger();
         int delayMs = ThreadLocalRandom.current().nextInt(100);
@@ -436,6 +542,12 @@ public class DeleteObjectsAccumulatorTest {
         for (int i = 0; i < ioNumber; i++, index += ioSize) {
             assertEquals(i, allIndices.get(index));
         }
+    }
+
+    private long failedDeleteMetricCount() throws Exception {
+        var field = DeleteObjectsAccumulator.class.getDeclaredField("DELETE_OBJECTS_FAILED_STATS");
+        field.setAccessible(true);
+        return ((com.automq.stream.s3.metrics.wrapper.DeltaHistogram) field.get(null)).cumulativeCount();
     }
 
 }
