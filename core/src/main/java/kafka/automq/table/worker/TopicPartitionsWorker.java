@@ -110,9 +110,16 @@ class TopicPartitionsWorker {
     private final ExecutorService flushExecutors;
     private final Channel channel;
     private final WriterFactory writerFactory;
+    private final PartitionSchemaProbe schemaProbe;
 
     public TopicPartitionsWorker(String topic, WorkerConfig config, WriterFactory writerFactory, Channel channel,
         EventLoop eventLoop, EventLoops eventLoops, ExecutorService flushExecutors, Semaphore commitLimiter) {
+        this(topic, config, writerFactory, channel, eventLoop, eventLoops, flushExecutors, commitLimiter, null);
+    }
+
+    TopicPartitionsWorker(String topic, WorkerConfig config, WriterFactory writerFactory, Channel channel, EventLoop eventLoop,
+        EventLoops eventLoops, ExecutorService flushExecutors, Semaphore commitLimiter, PartitionSchemaProbe schemaProbe) {
+        this.schemaProbe = schemaProbe;
         this.topic = topic;
         this.name = topic;
         this.config = config;
@@ -163,13 +170,16 @@ class TopicPartitionsWorker {
         }
         if (requireReset) {
             writers.clear();
+            if (writerFactory.needsTableReplay()) {
+                writerFactory.reset();
+            }
             requireReset = false;
         }
         try {
-            if (commitRequests.isEmpty() && !commit.starving) {
-                advanceSync.sync();
-            } else {
+            if (!commitRequests.isEmpty() || commit.starving) {
                 commit.commit();
+            } else if (!writerFactory.needsTableReplay()) {
+                advanceSync.sync();
             }
         } catch (Throwable e) {
             transitionTo(Status.IDLE);
@@ -278,8 +288,9 @@ class TopicPartitionsWorker {
         this.decompressedRatio = decompressedRatio;
     }
 
-    SyncTask newSyncTask(String type, Map<Integer, Long> startOffsets, long priority) {
-        return new SyncTask(String.format("[%s-%s-%s]", type, topic, SYNC_ID.getAndIncrement()), partitions, startOffsets, getAvgRecordSize(), priority);
+    SyncTask newSyncTask(String type, Map<Integer, Long> startOffsets, long priority, boolean replayFromCommittedOffset) {
+        return new SyncTask(String.format("[%s-%s-%s]", type, topic, SYNC_ID.getAndIncrement()),
+            partitions, startOffsets, getAvgRecordSize(), priority, replayFromCommittedOffset);
     }
 
     class SyncTask {
@@ -292,17 +303,19 @@ class TopicPartitionsWorker {
         private final double avgRecordSize;
         private final double decompressedRatio;
         private final long priority;
+        private final boolean replayFromCommittedOffset;
 
         final List<MicroSyncBatchTask> microSyncBatchTasks = new ArrayList<>();
 
         public SyncTask(String logContext, Map<Integer, Partition> partitions, Map<Integer, Long> startOffsets,
-            double avgRecordSize, long taskPriority) {
+            double avgRecordSize, long taskPriority, boolean replayFromCommittedOffset) {
             this.logContext = logContext;
             this.partitions = partitions;
             this.startOffsets = new HashMap<>(startOffsets);
             this.avgRecordSize = avgRecordSize;
             this.priority = taskPriority;
             this.decompressedRatio = getDecompressedRatio();
+            this.replayFromCommittedOffset = replayFromCommittedOffset;
         }
 
         public boolean hasMoreData() {
@@ -338,6 +351,7 @@ class TopicPartitionsWorker {
                 Writer taskWriter = writerFactory.newWriter();
                 writers.add(taskWriter);
                 PartitionWriteTaskContext ctx = new PartitionWriteTaskContext(taskWriter, workerEventLoop, flushExecutors, config, priority);
+                ctx.replayFromCommittedOffset = replayFromCommittedOffset;
                 microSyncBatchTasks.add(new MicroSyncBatchTask(logContext, ctx));
             }
             for (int i = 0; i < partitionSortedBySize.size(); i++) {
@@ -359,27 +373,25 @@ class TopicPartitionsWorker {
             plan();
             return CompletableFuture.allOf(microSyncBatchTasks
                     .stream()
-                    .map(t -> t.run().thenApply(rst -> {
-                        if (rst.ctx.requireReset) {
-                            TopicPartitionsWorker.this.requireReset = true;
-                        }
-                        updateDecompressedRatio();
-                        return rst;
-                    })).toArray(CompletableFuture[]::new)
+                    .map(MicroSyncBatchTask::run).toArray(CompletableFuture[]::new)
                 )
                 .thenApply(nil -> this)
-                .whenComplete((rst, ex) -> {
+                .whenCompleteAsync((rst, ex) -> {
                     moreQuota.release();
+                    for (MicroSyncBatchTask task : microSyncBatchTasks) {
+                        requireReset |= task.ctx.requireReset;
+                    }
                     if (ex != null) {
                         LOGGER.error("[SYNC_TASK_FAIL],{}", logContext, ex);
                         TopicPartitionsWorker.this.requireReset = true;
                     } else {
+                        updateDecompressedRatio();
                         TopicPartitionsWorker.this.writers.addAll(writers);
                         List<OffsetBound> offsetBounds = microSyncBatchTasks.stream().flatMap(t -> t.offsetBounds().stream()).collect(Collectors.toList());
                         double size = avgRecordSize * offsetBounds.stream().mapToLong(bound -> bound.end - bound.start).sum();
                         LOGGER.info("[SYNC_TASK],{},size={},decompressedRatio={},parallel={},partitions={},cost={}ms", logContext, size, decompressedRatio, microSyncBatchTasks.size(), offsetBounds, timer.elapsedAs(TimeUnit.MILLISECONDS));
                     }
-                });
+                }, eventLoop);
         }
 
         private void updateDecompressedRatio() {
@@ -459,7 +471,8 @@ class TopicPartitionsWorker {
             return CompletableFuture.allOf(partitionCfList.toArray(new CompletableFuture[0]))
                 .thenComposeAsync(nil -> {
                     if (ctx.requireReset) {
-                        return CompletableFuture.completedFuture(null);
+                        // A sibling partition can exit before an outstanding flush in this context is done.
+                        return ctx.lastFlushCf.handle((result, error) -> null);
                     } else {
                         return ctx.writer.flush(FlushMode.COMPLETE, ctx.flushExecutors, ctx.eventLoop)
                             .exceptionally(ex -> {
@@ -496,10 +509,10 @@ class TopicPartitionsWorker {
                 return;
             }
             fastNextSync.set(false);
-            SyncTask syncTask = newSyncTask("ADVANCED", startOffsetsOpt.get(), System.currentTimeMillis());
+            SyncTask syncTask = newSyncTask("ADVANCED", startOffsetsOpt.get(), System.currentTimeMillis(), false);
             syncTask.sync().whenCompleteAsync((task, e) -> {
                 transitionTo(Status.IDLE);
-                fastNextSync.set(task.hasMoreData());
+                fastNextSync.set(task != null && task.hasMoreData());
                 run();
             }, eventLoop);
 
@@ -560,40 +573,106 @@ class TopicPartitionsWorker {
                 transitionTo(Status.IDLE);
                 return;
             }
-            if (writerFactory.partitionSpec() != null && requestWrapper.request.specId() > writerFactory.partitionSpec().specId()) {
+            if (requestWrapper.request.schemaOnly()) {
+                probeSchema(requestWrapper);
+            } else {
+                if (schemaProbe != null) {
+                    schemaProbe.reset();
+                }
+                writeCommit(requestWrapper);
+            }
+        }
+
+        private void writeCommit(RequestWrapper requestWrapper) throws IOException {
+            CommitRequest request = requestWrapper.request;
+            boolean replay = writerFactory.needsTableReplay();
+            if (replay) {
+                if (!tryReloadTable()) {
+                    requireReset = true;
+                    commitResponse(requestWrapper, true, false);
+                    return;
+                }
+            } else {
+                applyPartitionSpec(request.specId());
+            }
+            config.refresh();
+
+            if (!replay) {
+                cleanupCommitedWriters(request.offsets());
+                if (request.offsets().equals(lastCommitRequestOffsets) && !writers.isEmpty()) {
+                    // fast commit previous timeout request
+                    commitResponse(requestWrapper, true, false);
+                    starving = true;
+                    return;
+                }
+            }
+            starving = false;
+            advanceSync.dirtyBytesCounter.set(0);
+            SyncTask syncTask = newSyncTask("COMMIT", startOffsets(request.offsets(), replay), requestWrapper.timestamp, replay);
+            syncTask.sync().whenCompleteAsync((task, e) -> {
+                if (e == null && !requireReset) {
+                    lastCommitRequestOffsets = request.offsets();
+                }
+                boolean hasMoreData = task != null && task.hasMoreData();
+                commitResponse(requestWrapper, hasMoreData, replay);
+                if (hasMoreData) {
+                    advanceSync.fastNextSync.set(true);
+                }
+            }, eventLoop);
+        }
+
+        private void probeSchema(RequestWrapper wrapper) {
+            if (schemaProbe == null) {
+                transitionTo(Status.IDLE);
+                wrapper.cf.complete(null);
+                return;
+            }
+            config.refresh();
+            writers.clear();
+            writerFactory.reset();
+            lastCommitRequestOffsets = Collections.emptyList();
+            schemaProbe.run(wrapper.request, partitions).thenComposeAsync(response ->
+                channel.asyncSend(topic, new Event(System.currentTimeMillis(), EventType.COMMIT_RESPONSE, response)), eventLoop)
+                .whenCompleteAsync((ignored, error) -> {
+                    transitionTo(Status.IDLE);
+                    if (error == null) {
+                        wrapper.cf.complete(null);
+                    } else {
+                        LOGGER.warn("[TABLE_SCHEMA_PROBE_RESPONSE_FAIL],{}", topic, error);
+                        wrapper.cf.completeExceptionally(error);
+                    }
+                    run();
+                }, eventLoop);
+        }
+
+        private Map<Integer, Long> startOffsets(List<WorkerOffset> requestedOffsets, boolean replay) {
+            Writer lastWriter = replay || writers.isEmpty() ? null : writers.get(writers.size() - 1);
+            return requestedOffsets.stream().collect(Collectors.toMap(
+                WorkerOffset::partition,
+                offset -> Optional.ofNullable(lastWriter)
+                    .map(writer -> writer.getOffsets().get(offset.partition()))
+                    .map(range -> range.end)
+                    .orElse(offset.offset())
+            ));
+        }
+
+        private void applyPartitionSpec(int requestedSpecId) {
+            PartitionSpec spec = writerFactory.partitionSpec();
+            if (spec != null && requestedSpecId > spec.specId()) {
                 writerFactory.reset();
                 writers.clear();
                 LOGGER.info("[WORKER_APPLY_NEW_PARTITION],{},spec={}", this, config.partitionByConfig());
             }
-            config.refresh();
+        }
 
-            cleanupCommitedWriters(requestWrapper.request.offsets());
-            if (requestWrapper.request.offsets().equals(lastCommitRequestOffsets) && !writers.isEmpty()) {
-                // fast commit previous timeout request
-                commitResponse(requestWrapper, true);
-                starving = true;
-                return;
+        private boolean tryReloadTable() {
+            try {
+                writerFactory.reloadTable();
+                return true;
+            } catch (RuntimeException e) {
+                LOGGER.warn("[TABLE_RELOAD_FAIL],{}", topic, e);
+                return false;
             }
-            starving = false;
-            advanceSync.dirtyBytesCounter.set(0);
-            Writer lastWriter = writers.isEmpty() ? null : writers.get(writers.size() - 1);
-            Map<Integer, Long> startOffsets = requestWrapper.request.offsets().stream().collect(Collectors.toMap(
-                WorkerOffset::partition,
-                o -> Optional.ofNullable(lastWriter)
-                    .map(w -> w.getOffsets().get(o.partition()))
-                    .map(offsetRange -> offsetRange.end)
-                    .orElse(o.offset())
-            ));
-            SyncTask syncTask = newSyncTask("COMMIT", startOffsets, requestWrapper.timestamp);
-            syncTask.sync().whenCompleteAsync((task, e) -> {
-                if (e == null) {
-                    lastCommitRequestOffsets = requestWrapper.request.offsets();
-                }
-                commitResponse(requestWrapper, task.hasMoreData());
-                if (task.hasMoreData()) {
-                    advanceSync.fastNextSync.set(true);
-                }
-            }, eventLoop);
         }
 
         /**
@@ -637,7 +716,8 @@ class TopicPartitionsWorker {
             if (requestCommitPartitions.isEmpty()) {
                 return null;
             }
-            RequestWrapper wrapper = new RequestWrapper(new CommitRequest(request.commitId(), request.topic(), request.specId(), requestCommitPartitions), requestWrapper.cf, requestWrapper.timestamp);
+            RequestWrapper wrapper = new RequestWrapper(new CommitRequest(request.commitId(), request.topic(), request.specId(),
+                requestCommitPartitions, request.schemaOnly()), requestWrapper.cf, requestWrapper.timestamp);
             if (System.currentTimeMillis() - wrapper.timestamp >= TimeUnit.SECONDS.toMillis(30)) {
                 LOGGER.warn("[DROP_EXPIRED_COMMIT_REQUEST],{}", wrapper.request.commitId());
                 starving = true;
@@ -646,7 +726,7 @@ class TopicPartitionsWorker {
             return wrapper;
         }
 
-        private CompletableFuture<Void> commitResponse(RequestWrapper requestWrapper, boolean fastCommit) {
+        private CompletableFuture<Void> commitResponse(RequestWrapper requestWrapper, boolean fastCommit, boolean replay) {
             CompletableFuture<Void> cf = CompletableFuture.completedFuture(null);
             cf = cf.thenComposeAsync(nil -> {
                 if (requireReset) {
@@ -699,6 +779,10 @@ class TopicPartitionsWorker {
                     LOGGER.error("[COMMIT_RESPONSE_FAIL],{}", topic, ex);
                     requestWrapper.cf.completeExceptionally(ex);
                 } else {
+                    if (replay && !requireReset) {
+                        LOGGER.info("[TABLE_REPLAY_RESUMED],{}", topic);
+                        writerFactory.completeTableReplay();
+                    }
                     requestWrapper.cf.complete(null);
                 }
                 transitionTo(Status.IDLE);

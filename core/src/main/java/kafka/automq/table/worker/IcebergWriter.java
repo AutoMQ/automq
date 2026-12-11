@@ -139,21 +139,9 @@ public class IcebergWriter implements Writer {
 
     protected boolean write0(int partition,
                              org.apache.kafka.common.record.Record kafkaRecord) throws IOException, RecordProcessorException {
-        ProcessingResult result = processor.process(partition, kafkaRecord);
-
-        if (!result.isSuccess()) {
-            DataError error = result.getError();
-            String recordContext = buildRecordContext(partition, kafkaRecord);
-            String errorMsg = String.format("Data processing failed for record: %s", recordContext);
-
-            if (config.errorsTolerance() == ErrorsTolerance.ALL
-                || (DataError.ErrorType.DATA_ERROR.equals(error.getType())
-                    && config.errorsTolerance().equals(ErrorsTolerance.INVALID_DATA))) {
-                INVALID_DATA_LOGGER.warn("[INVALID_DATA],{}", this, error.getCause());
-                return false;
-            } else {
-                throw new RecordProcessorException(errorMsg + " - " + error.getDetailedMessage(), error.getCause());
-            }
+        ProcessingResult result = processRecord(partition, kafkaRecord);
+        if (result == null) {
+            return false;
         }
 
         GenericRecord finalRecord = result.getFinalRecord();
@@ -503,6 +491,33 @@ public class IcebergWriter implements Writer {
     /**
      * Builds a descriptive context string for a Kafka record to include in error messages.
      */
+    Schema probeSchema(int partition, org.apache.kafka.common.record.Record record) throws RecordProcessorException {
+        ProcessingResult result = processRecord(partition, record);
+        if (result == null) {
+            return null;
+        }
+        RecordBinder probeBinder = RecordBinder.create(result.getFinalRecord(), result.getIdentifierColumns());
+        probeBinder.bind(result.getFinalRecord());
+        return probeBinder.getIcebergSchema();
+    }
+
+    private ProcessingResult processRecord(int partition, org.apache.kafka.common.record.Record record) throws RecordProcessorException {
+        ProcessingResult result = processor.process(partition, record);
+        if (result.isSuccess()) {
+            return result;
+        }
+
+        DataError error = result.getError();
+        if (config.errorsTolerance() == ErrorsTolerance.ALL
+            || (DataError.ErrorType.DATA_ERROR.equals(error.getType()) && config.errorsTolerance() == ErrorsTolerance.INVALID_DATA)) {
+            INVALID_DATA_LOGGER.warn("[INVALID_DATA],{}", this, error.getCause());
+            return null;
+        }
+        String recordContext = buildRecordContext(partition, record);
+        throw new RecordProcessorException("Data processing failed for record: " + recordContext + " - " + error.getDetailedMessage(),
+            error.getCause());
+    }
+
     private String buildRecordContext(int partition, org.apache.kafka.common.record.Record kafkaRecord) {
         return String.format("topic=%s, partition=%d, offset=%d, timestamp=%d",
             tableId.name(),

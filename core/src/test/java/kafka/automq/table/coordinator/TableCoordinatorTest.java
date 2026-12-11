@@ -44,10 +44,12 @@ import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.ExpireSnapshots;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.BeforeEach;
@@ -67,9 +69,11 @@ import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import scala.Option;
@@ -77,13 +81,17 @@ import scala.Some;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -137,6 +145,110 @@ class TableCoordinatorTest {
 
         coordinator = new TableCoordinator(catalog, TOPIC, metaStream, channel, new ImmediateEventLoop(), metadataCache, configSupplier);
         machine = coordinator.new CommitStatusMachine();
+    }
+
+    /** A proposal from a nonzero partition creates the table before the first checkpoint and data commit. */
+    @Test
+    void createsFromRemotePartitionBeforeDataRound() throws Exception {
+        TableIdentifier id = TableIdentifierUtil.of("db", TOPIC);
+        catalog.dropTable(id);
+        setLogConfigField("tableTopicPartitionBy", "id");
+        setLogConfigField("tableTopicIcebergAutoCreateProperties", List.of("format-version=2", "custom=value"));
+        var coordinated = new TableCoordinator(catalog, TOPIC, metaStream, channel, new ImmediateEventLoop(), metadataCache,
+            configSupplier, () -> true, () -> 1, Runnable::run);
+        var machine = coordinated.new CommitStatusMachine();
+        machine.nextRoundCommit();
+        machine.nextRoundCommit();
+
+        ArgumentCaptor<Event> events = ArgumentCaptor.forClass(Event.class);
+        verify(channel).send(eq(TOPIC), events.capture());
+        CommitRequest probe = events.getValue().payload();
+        assertTrue(probe.schemaOnly());
+        assertEquals(List.of(new WorkerOffset(0, 1, 0), new WorkerOffset(1, 1, 0)), probe.offsets());
+        Schema schema = new Schema(List.of(Types.NestedField.required(1, "id", Types.IntegerType.get())), Set.of(1));
+        String json = SchemaParser.toJson(schema);
+        offerProbe(probe, new WorkerOffset(1, 0, 5), json);
+        machine.nextRoundCommit();
+        assertFalse(catalog.tableExists(id));
+
+        offerProbe(probe, new WorkerOffset(1, 1, 5), json);
+        machine.nextRoundCommit();
+        Table created = catalog.loadTable(id);
+        assertEquals(Set.of("id"), created.schema().identifierFieldNames());
+        assertEquals("id", created.spec().fields().get(0).name());
+        assertEquals("value", created.properties().get("custom"));
+        verify(metaStream, never()).append(any(MetaKeyValue.class));
+
+        machine.nextRoundCommit();
+        verify(channel, times(2)).send(eq(TOPIC), events.capture());
+        CommitRequest request = events.getValue().payload();
+        assertFalse(request.schemaOnly());
+        assertEquals(probe.offsets(), request.offsets());
+
+        DataFile dataFile = DataFiles.builder(created.spec()).withPath("file:///tmp/table/data.parquet")
+            .withFileSizeInBytes(1024).withRecordCount(6).withPartitionPath("id=1").build();
+        CommitResponse response = new CommitResponse(created.spec().partitionType(), Errors.NONE, request.commitId(), TOPIC,
+            List.of(new WorkerOffset(0, 1, 0), new WorkerOffset(1, 1, 6)), List.of(dataFile), List.of(), TopicMetric.NOOP, List.of());
+        subChannel.offer(new Envelope(0, 2, new Event(0, EventType.COMMIT_RESPONSE, response)));
+        machine.tryMoveToCommittedStatus();
+        assertEquals(Status.COMMITTED, machine.status);
+        assertArrayEquals(new long[] {0, 6}, machine.last.nextOffsets);
+        Table committed = catalog.loadTable(id);
+        assertEquals(created.uuid(), committed.uuid());
+        assertEquals("6", committed.currentSnapshot().summary().get("added-records"));
+    }
+
+    /** A former partition-0 leader discards a create queued before leadership changed. */
+    @Test
+    void skipsQueuedCreateAfterLeadershipChanges() throws Exception {
+        Schema schema = table.schema();
+        TableIdentifier id = TableIdentifierUtil.of("db", TOPIC);
+        catalog.dropTable(id);
+        AtomicInteger epoch = new AtomicInteger(1);
+        ArrayDeque<Runnable> catalogTasks = new ArrayDeque<>();
+        var coordinated = new TableCoordinator(catalog, TOPIC, metaStream, channel, new ImmediateEventLoop(), metadataCache,
+            configSupplier, () -> true, epoch::get, catalogTasks::add);
+        var machine = coordinated.new CommitStatusMachine();
+        machine.nextRoundCommit();
+        catalogTasks.remove().run();
+        machine.nextRoundCommit();
+
+        ArgumentCaptor<Event> events = ArgumentCaptor.forClass(Event.class);
+        verify(channel).send(eq(TOPIC), events.capture());
+        CommitRequest probe = events.getValue().payload();
+        offerProbe(probe, new WorkerOffset(1, 1, 0), SchemaParser.toJson(schema));
+        machine.nextRoundCommit();
+        assertEquals(1, catalogTasks.size());
+        epoch.set(-1);
+        catalogTasks.remove().run();
+        machine.nextRoundCommit();
+
+        assertFalse(catalog.tableExists(id));
+        verify(metaStream, never()).append(any(MetaKeyValue.class));
+    }
+
+    /** A missing table with committed or prepared data requires recovery of the original table. */
+    @Test
+    void doesNotRecreateMissingTableWithCheckpointHistory() throws Exception {
+        catalog.dropTable(TableIdentifierUtil.of("db", TOPIC));
+        var coordinated = new TableCoordinator(catalog, TOPIC, metaStream, channel, new ImmediateEventLoop(), metadataCache,
+            configSupplier, () -> true, () -> 1, Runnable::run);
+        Checkpoint committed = new Checkpoint(Status.COMMITTED, UUID.randomUUID(), 1L, new long[] {0, 6},
+            UUID.randomUUID(), 0L, new long[0]);
+        var machine = coordinated.new CommitStatusMachine(committed);
+        machine.nextRoundCommit();
+        machine.nextRoundCommit();
+
+        verify(channel, never()).send(eq(TOPIC), any());
+        verify(metaStream, never()).append(any(MetaKeyValue.class));
+        Checkpoint prepared = new Checkpoint(Status.PRE_COMMIT, UUID.randomUUID(), 1L, new long[] {0, 0},
+            UUID.randomUUID(), 0L, new long[] {0, 6});
+        assertThrows(NoSuchTableException.class, () -> coordinated.new CommitStatusMachine(prepared));
+    }
+
+    private void offerProbe(CommitRequest request, WorkerOffset source, String schema) {
+        CommitResponse response = CommitResponse.schemaProbe(request, Errors.NONE, List.of(source), schema);
+        subChannel.offer(new Envelope(0, 1, new Event(0, EventType.COMMIT_RESPONSE, response)));
     }
 
     @Test

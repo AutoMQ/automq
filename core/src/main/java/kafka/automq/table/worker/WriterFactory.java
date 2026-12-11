@@ -28,4 +28,19 @@ public interface WriterFactory {
     PartitionSpec partitionSpec();
 
     void reset();
+
+    /**
+     * Returns whether the worker must replay from coordinator offsets after a table identity failure.
+     */
+    boolean needsTableReplay();
+
+    /**
+     * Reloads the current table from the catalog for replay, without creating it.
+     */
+    void reloadTable();
+
+    /**
+     * Clears the replay requirement after the worker sends a successful replay response.
+     */
+    void completeTableReplay();
 }
