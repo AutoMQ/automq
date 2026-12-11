@@ -55,4 +55,19 @@ public class IcebergWriterFactory implements WriterFactory {
     public void reset() {
         icebergTableManager.reset();
     }
+
+    @Override
+    public boolean needsTableReplay() {
+        return icebergTableManager.needsTableReplay();
+    }
+
+    @Override
+    public void reloadTable() {
+        icebergTableManager.reloadTable();
+    }
+
+    @Override
+    public void completeTableReplay() {
+        icebergTableManager.completeTableReplay();
+    }
 }

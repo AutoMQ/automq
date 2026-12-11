@@ -56,6 +56,8 @@ public class IcebergTableManager {
     private final WorkerConfig config;
     private volatile Table table;
     private volatile PartitionSpec partitionSpec;
+    // Set by a write task and cleared by the worker after it sends the replay response.
+    private volatile boolean needsTableReplay;
 
     public IcebergTableManager(Catalog catalog, TableIdentifier tableId, WorkerConfig config) {
         this.catalog = catalog;
@@ -69,8 +71,9 @@ public class IcebergTableManager {
             synchronized (this) {
                 currentTable = table;
                 if (currentTable == null) {
-                    table = currentTable = getTableOrCreate(schema, 1);
+                    currentTable = getTableOrCreate(schema, 1);
                     partitionSpec = currentTable.spec();
+                    table = currentTable;
                 }
             }
         }
@@ -151,8 +154,28 @@ public class IcebergTableManager {
         return partitionSpec;
     }
 
-    public void reset() {
+    /**
+     * Discards the cached table after writers settle. Pending replay also discards the cached spec.
+     */
+    public synchronized void reset() {
         table = null;
+        if (needsTableReplay) {
+            partitionSpec = null;
+        }
+    }
+
+    boolean needsTableReplay() {
+        return needsTableReplay;
+    }
+
+    void completeTableReplay() {
+        needsTableReplay = false;
+    }
+
+    synchronized void reloadTable() {
+        Table loaded = catalog.loadTable(tableId);
+        partitionSpec = loaded.spec();
+        table = loaded;
     }
 
     /**
@@ -176,10 +199,30 @@ public class IcebergTableManager {
     private synchronized void applySchemaChange(Table table, List<SchemaChange> changes, Set<String> expectedIdentifierFieldNames) {
         LOGGER.info("Applying schema changes to table {}, changes {}, identifier fields {}",
             tableId, changes.stream().map(c -> c.getType() + ":" + c.getColumnFullName()).toList(), expectedIdentifierFieldNames);
-        Tasks.range(1)
-            .retry(2)
-            .run(notUsed -> applyChanges(table, changes, expectedIdentifierFieldNames));
-        table.refresh();
+        try {
+            Tasks.range(1)
+                .retry(2)
+                .stopRetryOn(TableUuidMismatchException.class)
+                .run(notUsed -> {
+                    try {
+                        applyChanges(table, changes, expectedIdentifierFieldNames);
+                    } catch (IllegalStateException e) {
+                        throw classifySchemaFailure(e);
+                    }
+                });
+            table.refresh();
+        } catch (IllegalStateException e) {
+            throw classifySchemaFailure(e);
+        }
+    }
+
+    private RuntimeException classifySchemaFailure(IllegalStateException failure) {
+        // Iceberg 1.6 raises a plain IllegalStateException when a refresh changes the table UUID.
+        if (StringUtils.startsWith(failure.getMessage(), "Table UUID does not match:")) {
+            needsTableReplay = true;
+            return new TableUuidMismatchException(failure);
+        }
+        return failure;
     }
 
     @VisibleForTesting
@@ -376,6 +419,12 @@ public class IcebergTableManager {
     @FunctionalInterface
     public interface FlushAction {
         void perform() throws IOException;
+    }
+
+    static class TableUuidMismatchException extends RuntimeException {
+        TableUuidMismatchException(IllegalStateException cause) {
+            super(cause.getMessage(), cause);
+        }
     }
 
     static class SchemaChange {
