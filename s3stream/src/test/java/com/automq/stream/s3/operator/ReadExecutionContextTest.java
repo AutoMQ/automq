@@ -19,18 +19,21 @@
 
 package com.automq.stream.s3.operator;
 
+import com.automq.stream.s3.metrics.operations.S3ReadPurpose;
 import com.automq.stream.s3.metrics.operations.S3RequestSource;
 
 import org.junit.jupiter.api.Tag;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -42,65 +45,71 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("S3Unit")
 @Timeout(15)
 class ReadExecutionContextTest {
-    /** Stalled block-cache dispatch, timers or callbacks leave router WAL GETs and delivery running. */
+    /** Stalled foreground or compaction workers leave router produce GETs and the other workload running. */
     @ParameterizedTest
-    @EnumSource(Stage.class)
-    void blockedBlockCacheWorkDoesNotDelayRouterWalReads(Stage stage) throws Exception {
-        ObjectStorage blockCache = storage((short) 1, ReadExecutionContext.BLOCK_CACHE);
+    @MethodSource("isolatedWorkerStages")
+    void blockedIsolatedWorkDoesNotDelayOtherReads(ReadExecutionContext context, Stage stage) throws Exception {
+        ObjectStorage isolatedStorage = storage((short) 1, context);
         ObjectStorage routerWal = storage((short) 2, ReadExecutionContext.SHARED);
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        CompletableFuture<ByteBuf> blockRead = null;
+        ObjectStorage otherStorage = storage((short) 3, context == ReadExecutionContext.BACKGROUND
+            ? ReadExecutionContext.BLOCK_CACHE : ReadExecutionContext.BACKGROUND);
+        CompletableFuture<ByteBuf> isolatedRead = null;
         try {
-            stage.executor().execute(() -> stall(entered, release));
+            stage.executor(context).execute(() -> stall(entered, release));
             assertTrue(entered.await(5, TimeUnit.SECONDS));
-            blockRead = read(blockCache, false);
-            ByteBuf walResult = read(routerWal, false).get(5, TimeUnit.SECONDS);
+            isolatedRead = read(isolatedStorage, false);
+            read(otherStorage, false).get(5, TimeUnit.SECONDS).release();
+            ByteBuf walResult = readRouterWal(routerWal, false).get(5, TimeUnit.SECONDS);
             try {
                 assertEquals(42, walResult.readByte());
-                assertFalse(blockRead.isDone());
+                assertFalse(isolatedRead.isDone());
             } finally {
                 walResult.release();
             }
         } finally {
             release.countDown();
-            if (blockRead != null) {
-                blockRead.get(5, TimeUnit.SECONDS).release();
+            if (isolatedRead != null) {
+                isolatedRead.get(5, TimeUnit.SECONDS).release();
             }
-            blockCache.close();
+            isolatedStorage.close();
             routerWal.close();
+            otherStorage.close();
         }
     }
 
-    /** Fresh GETs bypass batching but still deliver on the block-cache callback thread. */
-    @Test
-    void freshBlockCacheReadsKeepTheirCallbackIsolation() throws Exception {
-        ObjectStorage blockCache = storage((short) 1, ReadExecutionContext.BLOCK_CACHE);
+    /** Fresh GETs bypass batching but retain the workload's callback isolation from router produce. */
+    @ParameterizedTest
+    @EnumSource(value = ReadExecutionContext.class, names = {"BLOCK_CACHE", "BACKGROUND"})
+    void freshReadsKeepTheirCallbackIsolation(ReadExecutionContext context) throws Exception {
+        ObjectStorage isolatedStorage = storage((short) 1, context);
         ObjectStorage routerWal = storage((short) 2, ReadExecutionContext.SHARED);
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        CompletableFuture<ByteBuf> blockRead = null;
+        CompletableFuture<ByteBuf> isolatedRead = null;
         try {
-            ReadExecutionContext.BLOCK_CACHE.callbacks().execute(() -> stall(entered, release));
+            context.callbacks().execute(() -> stall(entered, release));
             assertTrue(entered.await(5, TimeUnit.SECONDS));
-            blockRead = read(blockCache, true);
-            read(routerWal, true).get(5, TimeUnit.SECONDS).release();
-            assertFalse(blockRead.isDone());
+            isolatedRead = read(isolatedStorage, true);
+            readRouterWal(routerWal, true).get(5, TimeUnit.SECONDS).release();
+            assertFalse(isolatedRead.isDone());
         } finally {
             release.countDown();
-            if (blockRead != null) {
-                blockRead.get(5, TimeUnit.SECONDS).release();
+            if (isolatedRead != null) {
+                isolatedRead.get(5, TimeUnit.SECONDS).release();
             }
-            blockCache.close();
+            isolatedStorage.close();
             routerWal.close();
         }
     }
 
     /** Closing from an isolated read continuation leaves the borrowed context usable by another client. */
-    @Test
-    void closingFromBlockCacheCallbackPreservesContext() throws Exception {
-        ObjectStorage first = storage((short) 1, ReadExecutionContext.BLOCK_CACHE);
-        ObjectStorage second = storage((short) 2, ReadExecutionContext.BLOCK_CACHE);
+    @ParameterizedTest
+    @EnumSource(value = ReadExecutionContext.class, names = {"BLOCK_CACHE", "BACKGROUND"})
+    void closingFromIsolatedCallbackPreservesContext(ReadExecutionContext context) throws Exception {
+        ObjectStorage first = storage((short) 1, context);
+        ObjectStorage second = storage((short) 2, context);
         try {
             CompletableFuture<Void> closed = read(first, false).thenAccept(data -> {
                 data.release();
@@ -114,21 +123,23 @@ class ReadExecutionContextTest {
         }
     }
 
-    /** A slow synchronous continuation after a data GET cannot hold up a router WAL completion. */
-    @Test
-    void slowBlockCacheContinuationDoesNotDelayRouterWalRead() throws Exception {
-        ObjectStorage blockCache = storage((short) 1, ReadExecutionContext.BLOCK_CACHE);
+    /** Slow synchronous foreground or compaction continuations cannot hold up router produce GETs. */
+    @ParameterizedTest
+    @EnumSource(value = ReadExecutionContext.class, names = {"BLOCK_CACHE", "BACKGROUND"})
+    void slowContinuationDoesNotDelayRouterWalRead(ReadExecutionContext context) throws Exception {
+        ObjectStorage isolatedStorage = storage((short) 1, context);
         ObjectStorage routerWal = storage((short) 2, ReadExecutionContext.SHARED);
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         CompletableFuture<Void> continuation = new CompletableFuture<>();
         try {
             // Queue registration before dispatch so the continuation runs on the completing worker.
-            ReadExecutionContext.BLOCK_CACHE.eventLoop().submit(() -> {
-                CompletableFuture<ByteBuf> data = read(blockCache, false);
+            context.eventLoop().submit(() -> {
+                CompletableFuture<ByteBuf> data = read(isolatedStorage, false);
                 data.thenAccept(buf -> {
                     buf.release();
-                    assertTrue(Thread.currentThread().getName().startsWith("s3-block-cache-read-callback"));
+                    String prefix = context == ReadExecutionContext.BACKGROUND ? "s3-background-read" : "s3-block-cache-read";
+                    assertTrue(Thread.currentThread().getName().startsWith(prefix + "-callback"));
                     stall(entered, release);
                 }).whenComplete((ignored, error) -> {
                     if (error == null) {
@@ -139,13 +150,18 @@ class ReadExecutionContextTest {
                 });
             }).get(5, TimeUnit.SECONDS);
             assertTrue(entered.await(5, TimeUnit.SECONDS));
-            read(routerWal, false).get(5, TimeUnit.SECONDS).release();
+            readRouterWal(routerWal, false).get(5, TimeUnit.SECONDS).release();
         } finally {
             release.countDown();
             continuation.get(5, TimeUnit.SECONDS);
-            blockCache.close();
+            isolatedStorage.close();
             routerWal.close();
         }
+    }
+
+    private static Stream<Arguments> isolatedWorkerStages() {
+        return Stream.of(ReadExecutionContext.BLOCK_CACHE, ReadExecutionContext.BACKGROUND)
+            .flatMap(context -> Stream.of(Stage.values()).map(stage -> Arguments.of(context, stage)));
     }
 
     private static ObjectStorage storage(short bucket, ReadExecutionContext context) throws Exception {
@@ -158,14 +174,19 @@ class ReadExecutionContextTest {
 
     private static CompletableFuture<ByteBuf> read(ObjectStorage storage, boolean fresh) {
         return storage.rangeRead(new ObjectStorage.ReadOptions().bucket(storage.bucketId())
-            .source(S3RequestSource.ROUTER_WAL).freshRead(fresh), "key", 0, 1);
+            .freshRead(fresh), "key", 0, 1);
+    }
+
+    private static CompletableFuture<ByteBuf> readRouterWal(ObjectStorage storage, boolean fresh) {
+        return storage.rangeRead(new ObjectStorage.ReadOptions().bucket(storage.bucketId())
+            .source(S3RequestSource.ROUTER_WAL).readPurpose(S3ReadPurpose.ROUTER_PRODUCE).freshRead(fresh), "key", 0, 1);
     }
 
     private static void stall(CountDownLatch entered, CountDownLatch release) {
         entered.countDown();
         try {
             if (!release.await(10, TimeUnit.SECONDS)) {
-                throw new AssertionError("Timed out waiting to release the block-cache worker");
+                throw new AssertionError("Timed out waiting to release the isolated read worker");
             }
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
@@ -178,14 +199,14 @@ class ReadExecutionContextTest {
         CALLBACK,
         TIMER;
 
-        Executor executor() {
+        Executor executor(ReadExecutionContext context) {
             switch (this) {
                 case DISPATCH:
-                    return ReadExecutionContext.BLOCK_CACHE.eventLoop();
+                    return context.eventLoop();
                 case CALLBACK:
-                    return ReadExecutionContext.BLOCK_CACHE.callbacks();
+                    return context.callbacks();
                 default:
-                    return ReadExecutionContext.BLOCK_CACHE.scheduler();
+                    return context.scheduler();
             }
         }
     }

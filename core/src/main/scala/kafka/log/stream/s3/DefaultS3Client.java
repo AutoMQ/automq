@@ -213,6 +213,7 @@ public class DefaultS3Client implements Client {
             .buckets(config.dataBuckets())
             .tagging(config.objectTagging())
             .extension(EXTENSION_TYPE_KEY, EXTENSION_TYPE_BACKGROUND)
+            .readExecutionContext(ReadExecutionContext.BACKGROUND)
             .readWriteIsolate(false)
             .inboundLimiter(networkInboundLimiter)
             .outboundLimiter(networkOutboundLimiter)
