@@ -837,6 +837,34 @@ public class AwsObjectStorageTest {
         }
     }
 
+    /**
+     * Given a whole DeleteObjects request fails with a non-retriable S3 status,
+     * When the failure is converted to a DeleteObjectsException,
+     * Then every requested key is marked retriable so the accumulator keeps retrying it.
+     */
+    @Test
+    void testWholeDeleteObjectsFailureRetriesAllKeys() {
+        S3AsyncClient s3 = mock(S3AsyncClient.class);
+        when(s3.deleteObjects(any(DeleteObjectsRequest.class)))
+            .thenReturn(CompletableFuture.failedFuture(S3Exception.builder()
+                .message("Access Denied")
+                .statusCode(403)
+                .awsErrorDetails(software.amazon.awssdk.awscore.exception.AwsErrorDetails.builder()
+                    .errorCode("AccessDenied")
+                    .build())
+                .build()));
+        AwsObjectStorage storage = new AwsObjectStorage(s3, "bucket");
+
+        java.util.concurrent.ExecutionException executionException = Assertions.assertThrows(
+            java.util.concurrent.ExecutionException.class,
+            () -> storage.doDeleteObjects(List.of("key-1", "key-2")).get());
+        DeleteObjectsException ex = Assertions.assertInstanceOf(
+            DeleteObjectsException.class, executionException.getCause());
+
+        Assertions.assertEquals(Set.of("key-1", "key-2"), ex.getRetriableKeys().keySet());
+        Assertions.assertTrue(ex.getFailedKeyErrors().isEmpty());
+    }
+
     private static String md5Base64(ByteBuf data) throws Exception {
         MessageDigest md5 = MessageDigest.getInstance("MD5");
         for (ByteBuffer buffer : data.nioBuffers()) {

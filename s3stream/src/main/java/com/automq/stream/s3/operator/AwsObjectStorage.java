@@ -474,15 +474,9 @@ public class AwsObjectStorage extends AbstractObjectStorage {
     private DeleteObjectsException toDeleteObjectsException(List<String> objectKeys, Throwable ex) {
         DeleteObjectError error = deleteObjectError(ex);
         Map<String, DeleteObjectError> retriableKeys = new HashMap<>();
-        Map<String, DeleteObjectError> failedKeys = new HashMap<>();
-        Map<String, DeleteObjectError> target = isRetriableDeleteError(error) ? retriableKeys : failedKeys;
-        objectKeys.forEach(key -> target.put(key, error));
-        logDeleteObjectErrors(retriableKeys, failedKeys);
-        return new DeleteObjectsException("Failed to delete objects", Set.of(), retriableKeys, failedKeys);
-    }
-
-    private boolean isRetriableDeleteError(DeleteObjectError error) {
-        return true;
+        objectKeys.forEach(key -> retriableKeys.put(key, error));
+        logDeleteObjectErrors(retriableKeys, Map.of());
+        return new DeleteObjectsException("Failed to delete objects", Set.of(), retriableKeys, Map.of());
     }
 
     private boolean isRetriableStatus(int statusCode) {
