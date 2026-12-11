@@ -44,6 +44,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
@@ -145,7 +146,15 @@ public class AwsObjectStorage extends AbstractObjectStorage {
     public AwsObjectStorage(BucketURI bucketURI, Map<String, String> tagging,
         NetworkBandwidthLimiter networkInboundBandwidthLimiter, NetworkBandwidthLimiter networkOutboundBandwidthLimiter,
         boolean readWriteIsolate, boolean checkMode, String threadPrefix) {
-        super(bucketURI, networkInboundBandwidthLimiter, networkOutboundBandwidthLimiter, readWriteIsolate, checkMode, threadPrefix);
+        this(bucketURI, tagging, networkInboundBandwidthLimiter, networkOutboundBandwidthLimiter,
+            readWriteIsolate, checkMode, threadPrefix, ReadExecutionContext.SHARED);
+    }
+
+    private AwsObjectStorage(BucketURI bucketURI, Map<String, String> tagging,
+        NetworkBandwidthLimiter networkInboundBandwidthLimiter, NetworkBandwidthLimiter networkOutboundBandwidthLimiter,
+        boolean readWriteIsolate, boolean checkMode, String threadPrefix, ReadExecutionContext readExecutionContext) {
+        super(bucketURI, networkInboundBandwidthLimiter, networkOutboundBandwidthLimiter, readWriteIsolate, checkMode,
+            threadPrefix, readExecutionContext);
         this.bucket = bucketURI.bucket();
         this.tagging = tagging(tagging);
         this.serverSideEncryption = parseServerSideEncryption(bucketURI.extensionString(SERVER_SIDE_ENCRYPTION_KEY));
@@ -1120,6 +1129,7 @@ public class AwsObjectStorage extends AbstractObjectStorage {
         private boolean readWriteIsolate;
         private boolean checkS3ApiModel = false;
         private String threadPrefix = "";
+        private ReadExecutionContext readExecutionContext = ReadExecutionContext.SHARED;
 
         public Builder bucket(BucketURI bucketURI) {
             this.bucketURI = bucketURI;
@@ -1156,8 +1166,15 @@ public class AwsObjectStorage extends AbstractObjectStorage {
             return this;
         }
 
+        /** Selects process-owned batching, timer and callback threads for this client's reads. */
+        public Builder readExecutionContext(ReadExecutionContext readExecutionContext) {
+            this.readExecutionContext = Objects.requireNonNull(readExecutionContext);
+            return this;
+        }
+
         public AwsObjectStorage build() {
-            return new AwsObjectStorage(bucketURI, tagging, inboundLimiter, outboundLimiter, readWriteIsolate, checkS3ApiModel, threadPrefix);
+            return new AwsObjectStorage(bucketURI, tagging, inboundLimiter, outboundLimiter,
+                readWriteIsolate, checkS3ApiModel, threadPrefix, readExecutionContext);
         }
     }
 }
