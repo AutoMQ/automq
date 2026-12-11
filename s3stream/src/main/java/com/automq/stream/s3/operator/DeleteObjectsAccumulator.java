@@ -41,7 +41,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
@@ -53,12 +55,14 @@ public class DeleteObjectsAccumulator {
     public static final int DEFAULT_DELETE_OBJECTS_MAX_CONCURRENT_REQUEST_NUMBER = 100;
     private static final long DELETE_OBJECTS_RETRY_BASE_DELAY_MS = 1000;
     private static final long DELETE_OBJECTS_RETRY_MAX_DELAY_MS = 30 * 1000;
+    private static final double DELETE_OBJECTS_RETRY_JITTER = 0.2;
     private static final long DELETE_OPERATION_LOG_INTERVAL = 60 * 1000;
     private static final DeltaHistogram DELETE_OBJECTS_SUCCESS_STATS = OperationLatencyMetrics.operation(
         MetricsLevel.INFO, S3Operation.DELETE_OBJECTS, S3StreamMetricsConstant.LABEL_STATUS_SUCCESS);
     private static final DeltaHistogram DELETE_OBJECTS_FAILED_STATS = OperationLatencyMetrics.operation(
         MetricsLevel.INFO, S3Operation.DELETE_OBJECTS, S3StreamMetricsConstant.LABEL_STATUS_FAILED);
     private final Function<List<String>, CompletableFuture<Void>> deleteObjectsFunction;
+    private final ScheduledExecutorService retryScheduler;
     private final ConcurrentLinkedDeque<PendingDeleteRequest> deleteRequestQueue = new ConcurrentLinkedDeque<>();
     private final DeleteOperationSummary deleteOperationSummary = new DeleteOperationSummary();
     private final ReentrantLock queueLock = new ReentrantLock();
@@ -68,13 +72,21 @@ public class DeleteObjectsAccumulator {
     private final Semaphore concurrentRequestLimiter;
 
     public DeleteObjectsAccumulator(Function<List<String>, CompletableFuture<Void>> deleteObjectsFunction) {
-        this(DEFAULT_DELETE_OBJECTS_MAX_BATCH_SIZE, DEFAULT_DELETE_OBJECTS_MAX_CONCURRENT_REQUEST_NUMBER, deleteObjectsFunction);
+        this(DEFAULT_DELETE_OBJECTS_MAX_BATCH_SIZE, DEFAULT_DELETE_OBJECTS_MAX_CONCURRENT_REQUEST_NUMBER,
+            Threads.COMMON_SCHEDULER, deleteObjectsFunction);
     }
 
     public DeleteObjectsAccumulator(int maxBatchSize,
         int maxConcurrentRequestNumber,
         Function<List<String>, CompletableFuture<Void>> deleteObjectsFunction) {
+        this(maxBatchSize, maxConcurrentRequestNumber, Threads.COMMON_SCHEDULER, deleteObjectsFunction);
+    }
+
+    @VisibleForTesting
+    DeleteObjectsAccumulator(int maxBatchSize, int maxConcurrentRequestNumber,
+        ScheduledExecutorService retryScheduler, Function<List<String>, CompletableFuture<Void>> deleteObjectsFunction) {
         this.deleteObjectsFunction = deleteObjectsFunction;
+        this.retryScheduler = retryScheduler;
         this.maxBatchSize = maxBatchSize;
         this.concurrentRequestLimiter = new Semaphore(maxConcurrentRequestNumber);
     }
@@ -167,6 +179,7 @@ public class DeleteObjectsAccumulator {
             }).exceptionally(ex -> {
                 Throwable cause = ex.getCause();
                 if (cause instanceof DeleteObjectsException deleteObjectsException) {
+                    DELETE_OBJECTS_FAILED_STATS.record(timerUtil.elapsedAs(TimeUnit.NANOSECONDS));
                     deleteOperationSummary.recordDeleteOperation(objectKeys.size(), timerUtil.elapsedAs(TimeUnit.NANOSECONDS), false, deleteObjectsException.getFailedKeys());
                     handleDeleteObjectsException(requests, deleteObjectsException);
                 } else {
@@ -188,7 +201,8 @@ public class DeleteObjectsAccumulator {
         FutureUtil.completeExceptionally(requests.stream().map(request -> request.future).iterator(), ex);
     }
 
-    private void handleDeleteObjectsException(List<PendingDeleteRequest> requests,
+    @VisibleForTesting
+    void handleDeleteObjectsException(List<PendingDeleteRequest> requests,
         DeleteObjectsException ex) {
         Set<String> retriableKeys = ex.getRetriableKeys().keySet();
         Set<String> failedKeys = ex.getFailedKeyErrors().keySet();
@@ -215,6 +229,9 @@ public class DeleteObjectsAccumulator {
                     DeleteObjectsException retryDeleteException = deleteObjectsException(retryEx);
                     if (retryDeleteException != null) {
                         failedKeyErrors.putAll(retryDeleteException.getFailedKeyErrors());
+                    } else if (retryEx != null) {
+                        DeleteObjectError retryError = deleteObjectError(retryEx);
+                        requestRetriablePaths.forEach(path -> failedKeyErrors.put(path.key(), retryError));
                     }
                     completeRequestWithFailedKeys(request.future, failedKeyErrors);
                 });
@@ -224,12 +241,16 @@ public class DeleteObjectsAccumulator {
     }
 
     private void scheduleRetry(PendingDeleteRequest request) {
-        Threads.COMMON_SCHEDULER.schedule(() -> submitOrQueue(request), retryDelayMs(request.retryAttempt), TimeUnit.MILLISECONDS);
+        retryScheduler.schedule(() -> submitOrQueue(request), retryDelayMs(request.retryAttempt), TimeUnit.MILLISECONDS);
     }
 
-    private long retryDelayMs(int retryAttempt) {
+    @VisibleForTesting
+    long retryDelayMs(int retryAttempt) {
         int shift = Math.max(0, Math.min(retryAttempt - 1, 5));
-        return Math.min(DELETE_OBJECTS_RETRY_BASE_DELAY_MS << shift, DELETE_OBJECTS_RETRY_MAX_DELAY_MS);
+        long delay = Math.min(DELETE_OBJECTS_RETRY_BASE_DELAY_MS << shift, DELETE_OBJECTS_RETRY_MAX_DELAY_MS);
+        double jitter = ThreadLocalRandom.current().nextDouble(
+            1 - DELETE_OBJECTS_RETRY_JITTER, 1 + DELETE_OBJECTS_RETRY_JITTER);
+        return Math.max(1, Math.round(delay * jitter));
     }
 
     private DeleteObjectsException deleteObjectsException(Throwable ex) {
@@ -240,6 +261,11 @@ public class DeleteObjectsAccumulator {
             return deleteObjectsException;
         }
         return null;
+    }
+
+    private DeleteObjectError deleteObjectError(Throwable ex) {
+        Throwable cause = FutureUtil.cause(ex);
+        return new DeleteObjectError(cause.getClass().getSimpleName(), -1, cause.getMessage());
     }
 
     private void completeRequestWithFailedKeys(CompletableFuture<Void> future, Map<String, DeleteObjectError> failedKeys) {
