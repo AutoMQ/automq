@@ -307,7 +307,11 @@ public class MultiPartWriter implements Writer {
 
         private void upload0() {
             TimerUtil timerUtil = new TimerUtil();
-            FutureUtil.propagate(uploadIdCf.thenCompose(uploadId -> operator.uploadPart(writeOptions, path, uploadId, partNumber, partBuf)), partCf);
+            FutureUtil.propagate(uploadIdCf.whenComplete((uploadId, ex) -> {
+                if (ex != null) {
+                    partBuf.release();
+                }
+            }).thenCompose(uploadId -> operator.uploadPart(writeOptions, path, uploadId, partNumber, partBuf)), partCf);
             partCf.whenComplete((nil, ex) -> {
                 S3ObjectMetrics.recordUploadPartStage(timerUtil.elapsedAs(TimeUnit.NANOSECONDS));
             });
