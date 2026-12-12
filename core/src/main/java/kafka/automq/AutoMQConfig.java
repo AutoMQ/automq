@@ -23,6 +23,7 @@ import kafka.automq.zerozone.LocalWriteMode;
 import kafka.server.KafkaConfig;
 
 import org.apache.kafka.common.config.ConfigDef;
+import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.common.config.types.Password;
 import org.apache.kafka.common.utils.Utils;
 
@@ -249,6 +250,21 @@ public class AutoMQConfig {
     private static final String TABLE_TOPIC_PRODUCER_MAX_REQUEST_SIZE_DOC =
         "The internal Table Topic producer's maximum request size in bytes. Changes require a broker restart. "
             + "The internal topics' max.message.bytes setting applies independently.";
+    public static final String TABLE_TOPIC_CONSUMER_POLL_TIMEOUT_MS_CONFIG = "automq.table.topic.consumer.poll.timeout.ms";
+    private static final String TABLE_TOPIC_CONSUMER_POLL_TIMEOUT_MS_DOC =
+        "How long the internal Table Topic control and data consumers wait for records per poll, in milliseconds. "
+            + "Set to 0 for nonblocking polls. Longer waits can delay other coordinators on the same event loop. Changes require a broker restart.";
+    public static final String TABLE_TOPIC_CONSUMER_RECEIVE_BUFFER_BYTES_CONFIG = "automq.table.topic.consumer.receive.buffer.bytes";
+    private static final String TABLE_TOPIC_CONSUMER_RECEIVE_BUFFER_BYTES_DOC =
+        "The TCP receive buffer size in bytes for the internal Table Topic control and data consumers. "
+            + "Set to -1 to use the operating system default. Changes require a broker restart.";
+    private static final ConfigDef.Validator TABLE_TOPIC_CONSUMER_RECEIVE_BUFFER_VALIDATOR = ConfigDef.LambdaValidator.with(
+        (name, value) -> {
+            int bytes = (int) value;
+            if (bytes != -1 && bytes <= 0) {
+                throw new ConfigException(name, value, "Expected -1 or a positive receive buffer size in bytes");
+            }
+        }, () -> "-1 or a positive integer");
 
     public static final String ZONE_ROUTER_CHANNELS_CONFIG = "automq.zonerouter.channels";
     public static final String ZONE_ROUTER_CHANNELS_DOC = "The object storage buckets used by the cross zone router. Separate multiple bucket URIs with commas and use unique, stable bucket IDs."
@@ -399,7 +415,11 @@ public class AutoMQConfig {
             .define(AutoMQConfig.S3_METRICS_EXPORTER_PROM_PORT_CONFIG, INT, 9090, MEDIUM, AutoMQConfig.S3_METRICS_EXPORTER_PROM_PORT_DOC)
             .define(AutoMQConfig.TABLE_TOPIC_SCHEMA_REGISTRY_URL_CONFIG, STRING, null, MEDIUM, AutoMQConfig.TABLE_TOPIC_SCHEMA_REGISTRY_URL_DOC)
             .define(TABLE_TOPIC_PRODUCER_MAX_REQUEST_SIZE_CONFIG, INT, TABLE_TOPIC_PRODUCER_MAX_REQUEST_SIZE_DEFAULT,
-                atLeast(1), MEDIUM, TABLE_TOPIC_PRODUCER_MAX_REQUEST_SIZE_DOC);
+                atLeast(1), MEDIUM, TABLE_TOPIC_PRODUCER_MAX_REQUEST_SIZE_DOC)
+            .define(TABLE_TOPIC_CONSUMER_POLL_TIMEOUT_MS_CONFIG, INT, 10,
+                between(0, 100), MEDIUM, TABLE_TOPIC_CONSUMER_POLL_TIMEOUT_MS_DOC)
+            .define(TABLE_TOPIC_CONSUMER_RECEIVE_BUFFER_BYTES_CONFIG, INT, -1,
+                TABLE_TOPIC_CONSUMER_RECEIVE_BUFFER_VALIDATOR, MEDIUM, TABLE_TOPIC_CONSUMER_RECEIVE_BUFFER_BYTES_DOC);
     }
 
     private final long nodeEpoch = System.currentTimeMillis();

@@ -55,12 +55,17 @@ public class Channel {
     private static final String CONTROL_TOPIC = "__automq_table_control";
     private static final String DATA_TOPIC = "__automq_table_data";
     private static final long DEFAULT_PRODUCER_BUFFER_MEMORY = 32 * 1024 * 1024L;
+    private static final int MAX_PARTITION_FETCH_BYTES = 20 * 1024 * 1024;
     private final Properties clientBaseConfigs;
+    private final int receiveBufferBytes;
+    private final Duration pollTimeout;
     private final KafkaProducer<byte[], byte[]> producer;
     private volatile int dataTopicPartitionNums = -1;
 
     public Channel(KafkaConfig kafkaConfig) {
         clientBaseConfigs = ClientUtils.clusterClientBaseConfig(kafkaConfig);
+        receiveBufferBytes = kafkaConfig.getInt(AutoMQConfig.TABLE_TOPIC_CONSUMER_RECEIVE_BUFFER_BYTES_CONFIG);
+        pollTimeout = Duration.ofMillis(kafkaConfig.getInt(AutoMQConfig.TABLE_TOPIC_CONSUMER_POLL_TIMEOUT_MS_CONFIG));
         Properties props = new Properties();
         props.putAll(clientBaseConfigs);
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class);
@@ -105,28 +110,28 @@ public class Channel {
         return cf;
     }
 
-    public SubChannel subscribeControl() {
+    private Properties consumerProperties(String groupId) {
         Properties props = new Properties();
         props.putAll(clientBaseConfigs);
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
-        props.put(ConsumerConfig.GROUP_ID_CONFIG, "automq-table-control-consumer");
+        props.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
+        props.put(ConsumerConfig.RECEIVE_BUFFER_CONFIG, receiveBufferBytes);
+        props.put(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG, MAX_PARTITION_FETCH_BYTES);
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
         props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
+        return props;
+    }
+
+    public SubChannel subscribeControl() {
         @SuppressWarnings("resource")
-        KafkaConsumer<byte[], byte[]> consumer = new KafkaConsumer<>(props);
+        KafkaConsumer<byte[], byte[]> consumer = new KafkaConsumer<>(consumerProperties("automq-table-control-consumer"));
         consumer.assign(List.of(new TopicPartition(CONTROL_TOPIC, 0)));
-        return new KafkaConsumerSubChannel(consumer);
+        return new KafkaConsumerSubChannel(consumer, pollTimeout);
     }
 
     public SubChannel subscribeData(String topic, long offset) {
-        Properties props = new Properties();
-        props.putAll(clientBaseConfigs);
-        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
-        props.put(ConsumerConfig.GROUP_ID_CONFIG, "automq-table-data-consumer");
-        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
-        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
         @SuppressWarnings("resource")
-        KafkaConsumer<byte[], byte[]> consumer = new KafkaConsumer<>(props);
+        KafkaConsumer<byte[], byte[]> consumer = new KafkaConsumer<>(consumerProperties("automq-table-data-consumer"));
         int partitionNums = dataTopicPartitionNums();
         TopicPartition topicPartition = new TopicPartition(DATA_TOPIC, Math.abs(topic.hashCode() % partitionNums));
         consumer.assign(List.of(topicPartition));
@@ -135,7 +140,7 @@ public class Channel {
         } else {
             consumer.seek(topicPartition, offset);
         }
-        return new KafkaConsumerSubChannel(consumer);
+        return new KafkaConsumerSubChannel(consumer, pollTimeout);
     }
 
     private int dataTopicPartitionNums() {
@@ -159,10 +164,13 @@ public class Channel {
 
     public static class KafkaConsumerSubChannel implements SubChannel {
         private final KafkaConsumer<byte[], byte[]> consumer;
+        private final Duration pollTimeout;
         private final Queue<Envelope> left = new LinkedBlockingQueue<>();
 
-        public KafkaConsumerSubChannel(KafkaConsumer<byte[], byte[]> consumer) {
+        /** Wraps the assigned consumer and uses the timeout only when no decoded envelopes remain. */
+        public KafkaConsumerSubChannel(KafkaConsumer<byte[], byte[]> consumer, Duration pollTimeout) {
             this.consumer = consumer;
+            this.pollTimeout = pollTimeout;
         }
 
         @Override
@@ -170,7 +178,7 @@ public class Channel {
             if (!left.isEmpty()) {
                 return left.poll();
             }
-            ConsumerRecords<byte[], byte[]> records = consumer.poll(Duration.ofSeconds(0));
+            ConsumerRecords<byte[], byte[]> records = consumer.poll(pollTimeout);
             records.forEach(record -> {
                 try {
                     Event event = AvroCodec.decode(record.value());
