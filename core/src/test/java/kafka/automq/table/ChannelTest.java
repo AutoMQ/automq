@@ -42,7 +42,6 @@ import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
-import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.common.internals.Topic;
 import org.apache.kafka.common.record.AbstractRecords;
 import org.apache.kafka.common.record.CompressionType;
@@ -56,8 +55,6 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
 
 import java.time.Duration;
 import java.util.List;
@@ -71,7 +68,6 @@ import java.util.stream.IntStream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -128,40 +124,10 @@ class ChannelTest {
         }
     }
 
-    /** Control and data consumers share the broker defaults, including the larger per-partition fetch size. */
+    /** Both subscriptions use a short poll, the OS receive buffer and a 20 MiB partition fetch target. */
     @Test
-    void testConsumerDefaults() {
-        assertConsumerSettings(TestUtils.createDummyBrokerConfig(), 10, -1);
-    }
-
-    /** Broker overrides apply to both consumers, including nonblocking polling and the maximum timeout. */
-    @ParameterizedTest
-    @CsvSource({"0, 65536", "25, 1048576", "100, 1"})
-    void testConsumerOverrides(int timeoutMs, int receiveBufferBytes) {
-        Properties props = TestUtils.createDummyBrokerConfig();
-        props.setProperty("automq.table.topic.consumer.poll.timeout.ms", Integer.toString(timeoutMs));
-        props.setProperty("automq.table.topic.consumer.receive.buffer.bytes", Integer.toString(receiveBufferBytes));
-        assertConsumerSettings(props, timeoutMs, receiveBufferBytes);
-    }
-
-    /** Invalid poll timeouts and socket buffer sizes fail during broker configuration. */
-    @ParameterizedTest
-    @CsvSource({
-        "automq.table.topic.consumer.poll.timeout.ms, -1",
-        "automq.table.topic.consumer.poll.timeout.ms, 101",
-        "automq.table.topic.consumer.receive.buffer.bytes, -2",
-        "automq.table.topic.consumer.receive.buffer.bytes, 0"
-    })
-    void testInvalidConsumerSettings(String key, String value) {
-        Properties props = TestUtils.createDummyBrokerConfig();
-        props.setProperty(key, value);
-        ConfigException error = assertThrows(ConfigException.class, () -> KafkaConfig.fromProps(props));
-        assertTrue(error.getMessage().contains(key));
-    }
-
-    private void assertConsumerSettings(Properties props, int timeoutMs, int receiveBufferBytes) {
+    void testConsumerSettings() {
         String dataTopic = Topic.TABLE_TOPIC_DATA_TOPIC_NAME;
-        Duration timeout = Duration.ofMillis(timeoutMs);
         try (var producers = mockConstruction(KafkaProducer.class, (producer, context) -> {
             Properties producerProps = (Properties) context.arguments().get(0);
             assertFalse(producerProps.containsKey(ConsumerConfig.RECEIVE_BUFFER_CONFIG));
@@ -174,11 +140,11 @@ class ChannelTest {
             String group = context.getCount() == 1 ? "automq-table-control-consumer" : "automq-table-data-consumer";
             assertEquals(group, config.getString(ConsumerConfig.GROUP_ID_CONFIG));
             assertFalse(config.getBoolean(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG));
-            assertEquals(receiveBufferBytes, config.getInt(ConsumerConfig.RECEIVE_BUFFER_CONFIG));
+            assertEquals(-1, config.getInt(ConsumerConfig.RECEIVE_BUFFER_CONFIG));
             assertEquals(20 * MIB, config.getInt(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG));
             when(consumer.poll(any(Duration.class))).thenReturn(ConsumerRecords.empty());
         })) {
-            Channel channel = new Channel(KafkaConfig.fromProps(props));
+            Channel channel = new Channel(KafkaConfig.fromProps(TestUtils.createDummyBrokerConfig()));
             assertNull(channel.subscribeControl().poll());
             assertNull(channel.subscribeData("a", Channel.LATEST_OFFSET).poll());
             assertNull(channel.subscribeData("a", 41L).poll());
@@ -189,7 +155,7 @@ class ChannelTest {
             verify(consumers.constructed().get(1)).seekToEnd(List.of(partition));
             verify(consumers.constructed().get(2)).assign(List.of(partition));
             verify(consumers.constructed().get(2)).seek(partition, 41L);
-            consumers.constructed().forEach(consumer -> verify(consumer).poll(timeout));
+            consumers.constructed().forEach(consumer -> verify(consumer).poll(Duration.ofMillis(10)));
         }
     }
 
@@ -203,10 +169,10 @@ class ChannelTest {
         ConsumerRecords<byte[], byte[]> batch = new ConsumerRecords<>(Map.of(partition, List.of(
             new ConsumerRecord<>(partition.topic(), 0, 41L, null, encoded),
             new ConsumerRecord<>(partition.topic(), 0, 42L, null, encoded))));
-        Duration timeout = Duration.ofMillis(25);
+        Duration timeout = Duration.ofMillis(10);
         KafkaConsumer<byte[], byte[]> consumer = mock();
         when(consumer.poll(any(Duration.class))).thenReturn(batch).thenReturn(ConsumerRecords.empty());
-        Channel.SubChannel data = new Channel.KafkaConsumerSubChannel(consumer, timeout);
+        Channel.SubChannel data = new Channel.KafkaConsumerSubChannel(consumer);
 
         Envelope first = data.poll();
         assertEquals(41L, first.offset());
