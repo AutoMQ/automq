@@ -32,10 +32,13 @@ import java.util.concurrent.ScheduledExecutorService;
  * Storage clients borrow these daemon threads and never shut them down, allowing late GET
  * completions to release buffers after a client closes. Block-cache and background reads
  * have separate threads so their batching and synchronous continuations cannot hold up WAL reads
- * or each other. Background threads also serve compaction metadata and index reads.
+ * or each other. Router produce reads use dedicated storage clients borrowing their own context.
+ * Background threads also serve compaction metadata and index reads.
  */
 public enum ReadExecutionContext {
     SHARED("s3-read", Threads.COMMON_SCHEDULER),
+    ROUTER_PRODUCE("s3-router-produce-read", Executors.newSingleThreadScheduledExecutor(
+        ThreadUtils.createThreadFactory("s3-router-produce-read-timer", true))),
     BLOCK_CACHE("s3-block-cache-read", Executors.newSingleThreadScheduledExecutor(
         ThreadUtils.createThreadFactory("s3-block-cache-read-timer", true))),
     BACKGROUND("s3-background-read", Executors.newSingleThreadScheduledExecutor(

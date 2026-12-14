@@ -89,7 +89,10 @@ public class DefaultReader {
         this(objectStorage, config, time, null);
     }
 
-    /** Creates a reader using a provider-owned consumable object cache for finite record reads. */
+    /**
+     * Creates a reader using an optional provider-owned cache and read loop.
+     * Reads and index state use the configured loop, or the shared node loop by default.
+     */
     public DefaultReader(ObjectStorage objectStorage, ObjectWALConfig config, Time time, ObjectWALReadCache readCache) {
         this.objectStorage = objectStorage;
         this.nodePrefix = ObjectUtils.nodePrefix(config.clusterId(), config.nodeId(), config.type());
@@ -97,7 +100,8 @@ public class DefaultReader {
         this.source = config.source();
         this.readCache = readCache;
         this.time = time;
-        this.eventLoop = EVENT_LOOPS[Math.abs(config.nodeId() % EVENT_LOOPS.length)];
+        this.eventLoop = config.readEventLoop() != null ? config.readEventLoop()
+            : EVENT_LOOPS[Math.abs(config.nodeId() % EVENT_LOOPS.length)];
     }
 
     public CompletableFuture<StreamRecordBatch> get(RecordOffset recordOffset) {

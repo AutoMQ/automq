@@ -23,6 +23,7 @@ import com.automq.stream.s3.metrics.operations.S3ReadPurpose;
 import com.automq.stream.s3.metrics.operations.S3RequestSource;
 
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -33,6 +34,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import io.netty.buffer.ByteBuf;
@@ -45,6 +47,108 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("S3Unit")
 @Timeout(15)
 class ReadExecutionContextTest {
+    /** Produce clients progress while replay dispatch, callbacks or timers are blocked. */
+    @ParameterizedTest
+    @EnumSource(Stage.class)
+    void sharedWorkersDoNotDelayProduceClient(Stage stage) throws Exception {
+        ObjectStorage storage = storage((short) 1, ReadExecutionContext.SHARED);
+        ObjectStorage produceStorage = storage((short) 1, ReadExecutionContext.ROUTER_PRODUCE);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CompletableFuture<ByteBuf> replay = null;
+        try {
+            stage.executor(ReadExecutionContext.SHARED).execute(() -> stall(entered, release));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            replay = readReplay(storage);
+            readRouterWal(produceStorage, false).get(5, TimeUnit.SECONDS).release();
+            readRouterWal(produceStorage, true).get(5, TimeUnit.SECONDS).release();
+            assertFalse(replay.isDone());
+        } finally {
+            release.countDown();
+            if (replay != null) {
+                replay.get(5, TimeUnit.SECONDS).release();
+            }
+            storage.close();
+            produceStorage.close();
+        }
+    }
+
+    /** A saturated replay semaphore and its blocked read executor leave produce admission independent. */
+    @Test
+    void replayAdmissionDoesNotDelayProduceClient() throws Exception {
+        CountDownLatch replayDispatched = new CountDownLatch(1);
+        CountDownLatch quotaBlocked = new CountDownLatch(1);
+        AtomicInteger acquisitions = new AtomicInteger();
+        CompletableFuture<Void> replayGate = new CompletableFuture<>();
+        MemoryObjectStorage replayStorage = new MemoryObjectStorage(1) {
+            @Override
+            <T> CompletableFuture<T> acquireReadPermit(CompletableFuture<T> cf) {
+                if (acquisitions.incrementAndGet() == 2) {
+                    quotaBlocked.countDown();
+                }
+                return super.acquireReadPermit(cf);
+            }
+
+            @Override
+            CompletableFuture<ByteBuf> doRangeRead(ReadOptions options, String path, long start, long end) {
+                replayDispatched.countDown();
+                return replayGate.thenCompose(ignored -> super.doRangeRead(options, path, start, end));
+            }
+        };
+        ObjectStorage produceStorage = storage((short) 0, ReadExecutionContext.ROUTER_PRODUCE);
+        CompletableFuture<ByteBuf> replay = null;
+        CompletableFuture<ByteBuf> queuedReplay = null;
+        try {
+            replayStorage.write(new ObjectStorage.WriteOptions(), "key", Unpooled.wrappedBuffer(new byte[] {42}))
+                .get(5, TimeUnit.SECONDS);
+            replay = readReplay(replayStorage);
+            assertTrue(replayDispatched.await(5, TimeUnit.SECONDS));
+            // A fresh read cannot attach to the first GET and blocks this client's read executor on its quota.
+            queuedReplay = replayStorage.rangeRead(new ObjectStorage.ReadOptions()
+                .source(S3RequestSource.ROUTER_WAL).readPurpose(S3ReadPurpose.SNAPSHOT_REPLAY).freshRead(true), "key", 0, 1);
+            assertTrue(quotaBlocked.await(5, TimeUnit.SECONDS));
+            readRouterWal(produceStorage, false).get(5, TimeUnit.SECONDS).release();
+            readRouterWal(produceStorage, true).get(5, TimeUnit.SECONDS).release();
+            assertFalse(replay.isDone());
+            assertFalse(queuedReplay.isDone());
+        } finally {
+            replayGate.complete(null);
+            if (replay != null) {
+                replay.get(5, TimeUnit.SECONDS).release();
+            }
+            if (queuedReplay != null) {
+                queuedReplay.get(5, TimeUnit.SECONDS).release();
+            }
+            replayStorage.close();
+            produceStorage.close();
+        }
+    }
+
+    /** Stalled produce workers do not capture reads on the separate replay client. */
+    @ParameterizedTest
+    @EnumSource(Stage.class)
+    void produceWorkersDoNotDelayReplayClient(Stage stage) throws Exception {
+        ObjectStorage storage = storage((short) 1, ReadExecutionContext.ROUTER_PRODUCE);
+        ObjectStorage replayStorage = storage((short) 1, ReadExecutionContext.SHARED);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CompletableFuture<ByteBuf> produce = null;
+        try {
+            stage.executor(ReadExecutionContext.ROUTER_PRODUCE).execute(() -> stall(entered, release));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            produce = readRouterWal(storage, false);
+            readReplay(replayStorage).get(5, TimeUnit.SECONDS).release();
+            assertFalse(produce.isDone());
+        } finally {
+            release.countDown();
+            if (produce != null) {
+                produce.get(5, TimeUnit.SECONDS).release();
+            }
+            storage.close();
+            replayStorage.close();
+        }
+    }
+
     /** Stalled foreground or compaction workers leave router produce GETs and the other workload running. */
     @ParameterizedTest
     @MethodSource("isolatedWorkerStages")
@@ -79,9 +183,9 @@ class ReadExecutionContextTest {
         }
     }
 
-    /** Fresh GETs bypass batching but retain the workload's callback isolation from router produce. */
+    /** Fresh GETs bypass batching but retain the configured callback isolation from shared WAL reads. */
     @ParameterizedTest
-    @EnumSource(value = ReadExecutionContext.class, names = {"BLOCK_CACHE", "BACKGROUND"})
+    @EnumSource(value = ReadExecutionContext.class, names = {"BLOCK_CACHE", "BACKGROUND", "ROUTER_PRODUCE"})
     void freshReadsKeepTheirCallbackIsolation(ReadExecutionContext context) throws Exception {
         ObjectStorage isolatedStorage = storage((short) 1, context);
         ObjectStorage routerWal = storage((short) 2, ReadExecutionContext.SHARED);
@@ -106,26 +210,28 @@ class ReadExecutionContextTest {
 
     /** Closing from an isolated read continuation leaves the borrowed context usable by another client. */
     @ParameterizedTest
-    @EnumSource(value = ReadExecutionContext.class, names = {"BLOCK_CACHE", "BACKGROUND"})
+    @EnumSource(value = ReadExecutionContext.class, names = {"BLOCK_CACHE", "BACKGROUND", "ROUTER_PRODUCE"})
     void closingFromIsolatedCallbackPreservesContext(ReadExecutionContext context) throws Exception {
         ObjectStorage first = storage((short) 1, context);
         ObjectStorage second = storage((short) 2, context);
         try {
-            CompletableFuture<Void> closed = read(first, false).thenAccept(data -> {
+            CompletableFuture<ByteBuf> read = read(first, false);
+            CompletableFuture<Void> closed = read.thenAccept(data -> {
                 data.release();
                 first.close();
             });
             closed.get(5, TimeUnit.SECONDS);
-            read(second, false).get(5, TimeUnit.SECONDS).release();
+            CompletableFuture<ByteBuf> next = read(second, false);
+            next.get(5, TimeUnit.SECONDS).release();
         } finally {
             first.close();
             second.close();
         }
     }
 
-    /** Slow synchronous foreground or compaction continuations cannot hold up router produce GETs. */
+    /** Slow synchronous continuations on isolated workers cannot hold up shared WAL reads. */
     @ParameterizedTest
-    @EnumSource(value = ReadExecutionContext.class, names = {"BLOCK_CACHE", "BACKGROUND"})
+    @EnumSource(value = ReadExecutionContext.class, names = {"BLOCK_CACHE", "BACKGROUND", "ROUTER_PRODUCE"})
     void slowContinuationDoesNotDelayRouterWalRead(ReadExecutionContext context) throws Exception {
         ObjectStorage isolatedStorage = storage((short) 1, context);
         ObjectStorage routerWal = storage((short) 2, ReadExecutionContext.SHARED);
@@ -138,8 +244,7 @@ class ReadExecutionContextTest {
                 CompletableFuture<ByteBuf> data = read(isolatedStorage, false);
                 data.thenAccept(buf -> {
                     buf.release();
-                    String prefix = context == ReadExecutionContext.BACKGROUND ? "s3-background-read" : "s3-block-cache-read";
-                    assertTrue(Thread.currentThread().getName().startsWith(prefix + "-callback"));
+                    assertTrue(Thread.currentThread().getName().endsWith("-read-callback"));
                     stall(entered, release);
                 }).whenComplete((ignored, error) -> {
                     if (error == null) {
@@ -180,6 +285,11 @@ class ReadExecutionContextTest {
     private static CompletableFuture<ByteBuf> readRouterWal(ObjectStorage storage, boolean fresh) {
         return storage.rangeRead(new ObjectStorage.ReadOptions().bucket(storage.bucketId())
             .source(S3RequestSource.ROUTER_WAL).readPurpose(S3ReadPurpose.ROUTER_PRODUCE).freshRead(fresh), "key", 0, 1);
+    }
+
+    private static CompletableFuture<ByteBuf> readReplay(ObjectStorage storage) {
+        return storage.rangeRead(new ObjectStorage.ReadOptions().bucket(storage.bucketId())
+            .source(S3RequestSource.ROUTER_WAL).readPurpose(S3ReadPurpose.SNAPSHOT_REPLAY), "key", 0, 1);
     }
 
     private static void stall(CountDownLatch entered, CountDownLatch release) {

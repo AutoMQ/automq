@@ -27,6 +27,8 @@ import org.apache.kafka.common.config.ConfigException;
 import com.automq.stream.s3.metrics.operations.S3RequestSource;
 import com.automq.stream.s3.operator.BucketURI;
 import com.automq.stream.s3.operator.ObjectStorage;
+import com.automq.stream.s3.operator.ObjectStorageFactory;
+import com.automq.stream.s3.operator.ReadExecutionContext;
 import com.automq.stream.s3.wal.OpenMode;
 import com.automq.stream.s3.wal.impl.object.ObjectWALConfig;
 import com.automq.stream.s3.wal.impl.object.ObjectWALReadCache;
@@ -40,9 +42,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedConstruction;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -50,13 +54,16 @@ import io.netty.buffer.Unpooled;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -177,6 +184,88 @@ public class DefaultRouterChannelProviderTest {
             assertEquals(1, result.readableBytes());
             result.release();
             verify(storage).rangeRead(options, "closed", 0, 1);
+        }
+    }
+
+    /**
+     * Produce readers for local and remote nodes reuse clients only within their bucket and workload.
+     * Each reader is read-only, borrows a dedicated loop, and retains URI options and cache ownership.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testProduceChannelIsolationAndClose(boolean cacheEnabled) throws Exception {
+        List<BucketURI> buckets = List.of(BucketURI.parse("0@router-isolation-test://a?version=1"),
+            BucketURI.parse("1@router-isolation-test://b?mode=r&version=0"));
+        Map<Short, List<ObjectStorage>> clients = new HashMap<>();
+        Map<ObjectStorage, ReadExecutionContext> contexts = new HashMap<>();
+        ObjectStorageFactory.instance().registerProtocolHandler("router-isolation-test", builder -> {
+            ObjectStorage storage = mock(ObjectStorage.class);
+            when(storage.bucketId()).thenReturn(builder.bucket().bucketId());
+            clients.computeIfAbsent(builder.bucket().bucketId(), id -> new ArrayList<>()).add(storage);
+            contexts.put(storage, builder.readExecutionContext());
+            return storage;
+        });
+        DefaultRouterChannelProvider provider = new DefaultRouterChannelProvider(42, 123, buckets, "cluster", cacheEnabled);
+        List<ObjectWALConfig> configs = new ArrayList<>();
+        List<ObjectStorage> storages = new ArrayList<>();
+        List<ObjectWALReadCache> caches = new ArrayList<>();
+        try (MockedConstruction<ObjectWALService> wals = mockConstruction(ObjectWALService.class, (wal, context) -> {
+            storages.add((ObjectStorage) context.arguments().get(1));
+            configs.add((ObjectWALConfig) context.arguments().get(2));
+            assertEquals(false, context.arguments().get(3));
+            caches.add((ObjectWALReadCache) context.arguments().get(4));
+        })) {
+            try {
+                RouterChannel writer = provider.channel();
+                RouterChannel replay = provider.readOnlyChannel(43);
+                RouterChannel produce = provider.readOnlyChannel(43, true);
+                RouterChannel localProduce = provider.readOnlyChannel(42, true);
+                assertSame(writer, provider.readOnlyChannel(42));
+                assertSame(writer, provider.readOnlyChannel(42, false));
+                assertSame(replay, provider.readOnlyChannel(43, false));
+                assertSame(produce, provider.readOnlyChannel(43, true));
+                assertSame(localProduce, provider.readOnlyChannel(42, true));
+                assertNotSame(replay, produce);
+                assertNotSame(writer, localProduce);
+                assertEquals(8, wals.constructed().size());
+                assertEquals(4, contexts.size());
+                for (int bucket = 0; bucket < 2; bucket++) {
+                    assertEquals(2, clients.get((short) bucket).size());
+                    assertSame(storages.get(bucket), storages.get(bucket + 2));
+                    assertSame(storages.get(bucket + 4), storages.get(bucket + 6));
+                    assertNotSame(storages.get(bucket), storages.get(bucket + 4));
+                    assertEquals(ReadExecutionContext.SHARED, contexts.get(storages.get(bucket)));
+                    assertEquals(ReadExecutionContext.ROUTER_PRODUCE, contexts.get(storages.get(bucket + 4)));
+                }
+                for (int i = 0; i < configs.size(); i++) {
+                    ObjectWALConfig config = configs.get(i);
+                    assertEquals(S3RequestSource.ROUTER_WAL, config.source());
+                    assertEquals(i % 2 == 0 ? 1 : 0, config.version());
+                    if (i < 4) {
+                        assertNull(config.readEventLoop());
+                    } else {
+                        assertEquals(OpenMode.READ_ONLY, config.openMode());
+                        assertTrue(config.readEventLoop().getName().startsWith("ROUTER_PRODUCE_WAL_READER_"));
+                        assertSame(configs.get(i - i % 2).readEventLoop(), config.readEventLoop());
+                    }
+                    if (cacheEnabled) {
+                        assertNotNull(caches.get(i));
+                        assertSame(caches.get(0), caches.get(i));
+                    } else {
+                        assertNull(caches.get(i));
+                    }
+                }
+            } finally {
+                provider.close();
+            }
+            for (ObjectWALService wal : wals.constructed()) {
+                verify(wal, times(1)).shutdownGracefully();
+            }
+            for (ObjectStorage storage : contexts.keySet()) {
+                verify(storage, times(1)).close();
+            }
+            // Closing a provider never shuts down process-owned read loops borrowed by other WALs.
+            configs.get(4).readEventLoop().submit(() -> { }).get(5, TimeUnit.SECONDS);
         }
     }
 

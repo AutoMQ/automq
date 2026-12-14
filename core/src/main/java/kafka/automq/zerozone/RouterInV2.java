@@ -129,7 +129,7 @@ public class RouterInV2 implements NonBlockingLocalRouterHandler {
 
     private CompletableFuture<AutomqZoneRouterResponse> handleZoneRouterRequest0(AutomqZoneRouterRequestData request) {
         RouterRecordV2 routerRecord = RouterRecordV2.decode(Unpooled.wrappedBuffer(request.metadata()));
-        RouterChannel routerChannel = channelProvider.readOnlyChannel(routerRecord.nodeId());
+        RouterChannel routerChannel = channelProvider.readOnlyChannel(routerRecord.nodeId(), true);
         List<PartitionProduceRequest> requests = routerRecord.channelOffsets().stream()
             .map(offset -> new PartitionProduceRequest(ChannelOffset.of(offset))).collect(Collectors.toList());
         AtomicLong inflight = committedEpochManager.tryAcquire(request.routeEpoch()).orElse(null);

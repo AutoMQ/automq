@@ -26,7 +26,16 @@ public interface RouterChannelProvider extends MetadataListener {
 
     RouterChannel channel();
 
-    RouterChannel readOnlyChannel(int node);
+    /** Returns the existing channel for replay and other non-produce reads. */
+    default RouterChannel readOnlyChannel(int node) {
+        return readOnlyChannel(node, false);
+    }
+
+    /**
+     * Returns a channel for the node, isolating produce reads in dedicated read-only WALs
+     * and per-bucket storage clients when producePath is true, including for the local node.
+     */
+    RouterChannel readOnlyChannel(int node, boolean producePath);
 
     RouterChannelEpoch epoch();
 
