@@ -33,6 +33,7 @@ public class CommitRequest implements Payload {
     private String topic;
     private List<WorkerOffset> offsets;
     private int specId;
+    private boolean schemaOnly;
     private final Schema avroSchema;
 
     private static final Schema AVRO_SCHEMA = SchemaBuilder.builder().record(CommitRequest.class.getName())
@@ -41,6 +42,7 @@ public class CommitRequest implements Payload {
         .name("topic").type().stringType().noDefault()
         .name("offsets").type().array().items(WorkerOffset.AVRO_SCHEMA).noDefault()
         .name("specId").type().nullable().intType().intDefault(NOOP_SPEC_ID)
+        .name("schemaOnly").type().booleanType().booleanDefault(false)
         .endRecord();
 
     // used by avro deserialize reflection
@@ -53,6 +55,12 @@ public class CommitRequest implements Payload {
     }
 
     public CommitRequest(UUID commitId, String topic, int specId, List<WorkerOffset> offsets) {
+        this(commitId, topic, specId, offsets, false);
+    }
+
+    /** Builds a commit request or a schema-only probe for the requested partitions. */
+    public CommitRequest(UUID commitId, String topic, int specId, List<WorkerOffset> offsets, boolean schemaOnly) {
+        this.schemaOnly = schemaOnly;
         this.commitId = commitId;
         this.topic = topic;
         this.offsets = offsets;
@@ -76,6 +84,9 @@ public class CommitRequest implements Payload {
             case 3:
                 this.specId = (Integer) v;
                 return;
+            case 4:
+                this.schemaOnly = (Boolean) v;
+                return;
             default:
                 // ignore the object, it must be from a newer version of the format
         }
@@ -92,6 +103,8 @@ public class CommitRequest implements Payload {
                 return offsets;
             case 3:
                 return specId;
+            case 4:
+                return schemaOnly;
             default:
                 throw new IllegalArgumentException("Unknown field index: " + i);
         }
@@ -118,12 +131,18 @@ public class CommitRequest implements Payload {
         return specId;
     }
 
+    /** Returns whether this round requests record schemas without staging Iceberg files. */
+    public boolean schemaOnly() {
+        return schemaOnly;
+    }
+
     @Override
     public String toString() {
         return "CommitRequest{" +
             "commitId=" + commitId +
             ", topic='" + topic + '\'' +
             ", offsets=" + offsets +
+            ", schemaOnly=" + schemaOnly +
             ", specId=" + specId +
             '}';
     }

@@ -29,6 +29,7 @@ import kafka.automq.table.events.EventType;
 import kafka.automq.table.events.WorkerOffset;
 import kafka.automq.table.metric.TableTopicMetricsManager;
 import kafka.automq.table.utils.PartitionUtil;
+import kafka.automq.table.utils.TableCreation;
 import kafka.automq.table.utils.TableIdentifierUtil;
 import kafka.log.streamaspect.MetaKeyValue;
 import kafka.log.streamaspect.MetaStream;
@@ -39,6 +40,7 @@ import org.apache.kafka.storage.internals.log.LogConfig;
 import com.automq.stream.s3.metrics.Metrics;
 import com.automq.stream.s3.metrics.TimerUtil;
 import com.automq.stream.utils.Systems;
+import com.automq.stream.utils.ThreadUtils;
 import com.automq.stream.utils.Threads;
 import com.automq.stream.utils.Time;
 import com.automq.stream.utils.threads.EventLoop;
@@ -47,7 +49,10 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RowDelta;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.Transaction;
@@ -66,9 +71,15 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
 @SuppressWarnings({"CyclomaticComplexity", "NPathComplexity"})
@@ -76,6 +87,8 @@ public class TableCoordinator implements Closeable {
     private static final Logger LOGGER = LoggerFactory.getLogger(TableCoordinator.class);
     private static final ScheduledExecutorService SCHEDULER = Threads.newSingleThreadScheduledExecutor("table-coordinator", true, LOGGER);
     private static final ExecutorService EXPIRE_SNAPSHOT_EXECUTOR = Threads.newFixedThreadPool(Systems.CPU_CORES * 2, "table-coordinator-expire-snapshot", true, LOGGER);
+    private static final Executor CATALOG_EXECUTOR = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
+        new ArrayBlockingQueue<>(128), ThreadUtils.createThreadFactory("table-coordinator-catalog", true));
     private static final String TABLE_COMMIT_CHECKPOINT_KEY = "TABLE_COMMIT_CHECKPOINT";
     private static final String SNAPSHOT_COMMIT_ID = "automq.commit.id";
     private static final String WATERMARK = "automq.watermark";
@@ -95,12 +108,31 @@ public class TableCoordinator implements Closeable {
     private final long commitTimeout = TimeUnit.SECONDS.toMillis(30);
     private volatile boolean closed = false;
     private final Supplier<LogConfig> config;
+    private final BooleanSupplier coordinatedCreation;
+    private final IntSupplier leaderEpoch;
+    private final Executor catalogExecutor;
     private final Metrics.LongGaugeBundle.LongGauge delayMetric;
     private final Metrics.DoubleGaugeBundle.DoubleGauge fieldsPerSecondMetric;
 
     public TableCoordinator(Catalog catalog, String topic, MetaStream metaStream, Channel channel,
                             EventLoop eventLoop, MetadataCache metadataCache, Supplier<LogConfig> config) {
+        this(catalog, topic, metaStream, channel, eventLoop, metadataCache, config, () -> false, () -> -1);
+    }
+
+    /** Coordinates Table Topic commits and, when finalized, S3 Tables creation while partition 0 is led locally. */
+    public TableCoordinator(Catalog catalog, String topic, MetaStream metaStream, Channel channel,
+        EventLoop eventLoop, MetadataCache metadataCache, Supplier<LogConfig> config, BooleanSupplier coordinatedCreation,
+        IntSupplier leaderEpoch) {
+        this(catalog, topic, metaStream, channel, eventLoop, metadataCache, config, coordinatedCreation, leaderEpoch, CATALOG_EXECUTOR);
+    }
+
+    TableCoordinator(Catalog catalog, String topic, MetaStream metaStream, Channel channel,
+        EventLoop eventLoop, MetadataCache metadataCache, Supplier<LogConfig> config, BooleanSupplier coordinatedCreation,
+        IntSupplier leaderEpoch, Executor catalogExecutor) {
         this.catalog = catalog;
+        this.coordinatedCreation = coordinatedCreation;
+        this.leaderEpoch = leaderEpoch;
+        this.catalogExecutor = catalogExecutor;
         this.topic = topic;
         this.name = topic;
         this.metaStream = metaStream;
@@ -122,6 +154,9 @@ public class TableCoordinator implements Closeable {
         // await for a while to avoid multi coordinators concurrent commit.
         SCHEDULER.schedule(() -> {
             eventLoop.execute(() -> {
+                if (closed) {
+                    return;
+                }
                 try {
                     // recover checkpoint from metaStream
                     Optional<ByteBuffer> buf = metaStream.get(TABLE_COMMIT_CHECKPOINT_KEY);
@@ -134,6 +169,9 @@ public class TableCoordinator implements Closeable {
                     this.run();
                 } catch (Throwable e) {
                     LOGGER.error("[TABLE_COORDINATOR_START_FAIL],{}", this, e);
+                    if (!closed && coordinatedCreation.getAsBoolean()) {
+                        SCHEDULER.schedule(this::start, 30, TimeUnit.SECONDS);
+                    }
                 }
             });
         }, 10, TimeUnit.SECONDS);
@@ -226,6 +264,9 @@ public class TableCoordinator implements Closeable {
         private long[] partitionWatermarks = new long[0];
         private boolean fastNextCommit;
         private long polledOffset = 0;
+        private SchemaProbeRound probe;
+        private CatalogTask catalogTask;
+        private long nextTableCheck;
 
         String lastAppliedPartitionBy;
 
@@ -284,14 +325,16 @@ public class TableCoordinator implements Closeable {
         }
 
         public void nextRoundCommit() throws Exception {
-            // drain the sub channel to avoid catchup-read
-            for (; ; ) {
-                Envelope envelope = subChannel.poll();
-                if (envelope == null) {
-                    break;
+            if (coordinatedCreation.getAsBoolean()) {
+                if (leaderEpoch.getAsInt() < 0 || !prepareTable()) {
+                    return;
                 }
-                polledOffset = envelope.offset();
+            } else {
+                probe = null;
+                catalogTask = null;
             }
+
+            drainResponses();
             long nextCheck = config.get().tableTopicCommitInterval - (time.milliseconds() - lastCommitTimestamp);
             if (!fastNextCommit && nextCheck > 0) {
                 return;
@@ -325,6 +368,163 @@ public class TableCoordinator implements Closeable {
             channel.send(topic, new Event(time.milliseconds(), EventType.COMMIT_REQUEST, commitRequest));
         }
 
+        private void drainResponses() {
+            // drain the sub channel to avoid catchup-read
+            for (; ; ) {
+                Envelope envelope = subChannel.poll();
+                if (envelope == null) {
+                    break;
+                }
+                polledOffset = envelope.offset();
+            }
+        }
+
+        private boolean prepareTable() throws Exception {
+            if (table != null) {
+                return true;
+            }
+            if (catalogTask != null) {
+                if (!catalogTask.result().isDone()) {
+                    return false;
+                }
+                CatalogTask completed = catalogTask;
+                catalogTask = null;
+                if (!ownsCreation(completed.epoch(), completed.config())) {
+                    return false;
+                }
+                table = completed.result().join();
+                if (table != null) {
+                    fastNextCommit = true;
+                    return true;
+                }
+                if (Arrays.stream(last.nextOffsets).anyMatch(offset -> offset > 0)) {
+                    LOGGER.error("[TABLE_MISSING_WITH_CHECKPOINT],{}", tableIdentifier);
+                    nextTableCheck = time.milliseconds() + config.get().tableTopicCommitInterval;
+                } else {
+                    sendSchemaProbe(completed.epoch(), completed.config());
+                }
+                return false;
+            }
+            if (probe != null) {
+                pollSchemaProbe();
+                return false;
+            }
+            if (time.milliseconds() >= nextTableCheck) {
+                int epoch = leaderEpoch.getAsInt();
+                LogConfig currentConfig = config.get();
+                submitCatalogTask(epoch, currentConfig, () -> {
+                    try {
+                        return catalog.loadTable(tableIdentifier);
+                    } catch (NoSuchTableException missing) {
+                        return null;
+                    }
+                });
+            }
+            return false;
+        }
+
+        private void sendSchemaProbe(int epoch, LogConfig currentConfig) throws Exception {
+            int partitionCount = (Integer) metadataCache.numPartitions(topic).get();
+            List<WorkerOffset> offsets = new ArrayList<>(partitionCount);
+            for (int partition = 0; partition < partitionCount; partition++) {
+                int partitionEpoch = metadataCache.getPartitionInfo(topic, partition).get().leaderEpoch();
+                long offset = partition < last.nextOffsets.length ? last.nextOffsets[partition] : 0;
+                offsets.add(new WorkerOffset(partition, partitionEpoch, offset));
+            }
+            // Resolve the initial seek-to-end before workers can send their answers.
+            drainResponses();
+            UUID id = UUID.randomUUID();
+            channel.send(topic, new Event(time.milliseconds(), EventType.COMMIT_REQUEST,
+                new CommitRequest(id, topic, CommitRequest.NOOP_SPEC_ID, offsets, true)));
+            long now = time.milliseconds();
+            probe = new SchemaProbeRound(id, epoch, currentConfig, offsets, new BitSet(partitionCount), now);
+            nextTableCheck = now + currentConfig.tableTopicCommitInterval;
+        }
+
+        private void pollSchemaProbe() {
+            if (!ownsCreation(probe.epoch(), probe.config())) {
+                probe = null;
+                return;
+            }
+            Envelope envelope;
+            while ((envelope = subChannel.poll()) != null) {
+                polledOffset = envelope.offset();
+                CommitResponse response = envelope.event().payload();
+                if (!probe.id().equals(response.commitId()) || !topic.equals(response.topic())) {
+                    continue;
+                }
+                if (handleSchemaProposal(response)) {
+                    probe = null;
+                    return;
+                }
+                for (WorkerOffset offset : response.nextOffsets()) {
+                    if (matchesProbe(offset)) {
+                        probe.completed().set(offset.partition());
+                    }
+                }
+                if (response.code() == Errors.MORE_DATA) {
+                    nextTableCheck = 0;
+                }
+            }
+            if (probe.completed().cardinality() == probe.offsets().size()
+                || time.milliseconds() - probe.sentAt() >= commitTimeout) {
+                probe = null;
+            }
+        }
+
+        private boolean handleSchemaProposal(CommitResponse response) {
+            if (response.proposedSchema() == null || response.code() != Errors.NONE || response.nextOffsets().size() != 1) {
+                return false;
+            }
+            WorkerOffset source = response.nextOffsets().get(0);
+            if (!matchesProbe(source)) {
+                return false;
+            }
+            LogConfig currentConfig = probe.config();
+            Schema schema;
+            PartitionSpec spec;
+            try {
+                schema = SchemaParser.fromJson(response.proposedSchema());
+                spec = PartitionUtil.buildPartitionSpec(PartitionUtil.parsePartitionBy(currentConfig.tableTopicPartitionBy), schema);
+            } catch (IllegalArgumentException invalidSchema) {
+                LOGGER.warn("[TABLE_SCHEMA_PROPOSAL_INVALID],{},{}", tableIdentifier, source, invalidSchema);
+                return false;
+            }
+            submitCatalogTask(probe.epoch(), currentConfig, () -> {
+                if (!hasCurrentEpoch(source)) {
+                    return null;
+                }
+                TableCreation.create(catalog, tableIdentifier, schema, spec, currentConfig.tableTopicLocation,
+                    currentConfig.tableTopicIcebergAutoCreateProperties);
+                return catalog.loadTable(tableIdentifier);
+            });
+            return true;
+        }
+
+        private boolean matchesProbe(WorkerOffset source) {
+            if (source.partition() < 0 || source.partition() >= probe.offsets().size()) {
+                return false;
+            }
+            WorkerOffset requested = probe.offsets().get(source.partition());
+            return source.epoch() == requested.epoch() && source.offset() >= requested.offset() && hasCurrentEpoch(source);
+        }
+
+        private boolean hasCurrentEpoch(WorkerOffset source) {
+            var current = metadataCache.getPartitionInfo(topic, source.partition());
+            return current.isDefined() && current.get().leaderEpoch() == source.epoch();
+        }
+
+        private void submitCatalogTask(int epoch, LogConfig currentConfig, Supplier<Table> task) {
+            CompletableFuture<Table> result = CompletableFuture.supplyAsync(
+                () -> ownsCreation(epoch, currentConfig) ? task.get() : null, catalogExecutor);
+            catalogTask = new CatalogTask(epoch, currentConfig, result);
+        }
+
+        private boolean ownsCreation(int epoch, LogConfig currentConfig) {
+            return epoch >= 0 && !closed && coordinatedCreation.getAsBoolean()
+                && leaderEpoch.getAsInt() == epoch && config.get() == currentConfig;
+        }
+
         public void tryMoveToCommittedStatus() throws Exception {
             for (; ; ) {
                 boolean awaitCommitTimeout = (time.milliseconds() - requestCommitTimestamp) > commitTimeout;
@@ -336,7 +536,7 @@ public class TableCoordinator implements Closeable {
                         } else {
                             polledOffset = envelope.offset();
                             CommitResponse commitResponse = envelope.event().payload();
-                            if (!processing.commitId.equals(commitResponse.commitId())) {
+                            if (!processing.commitId.equals(commitResponse.commitId()) || commitResponse.proposedSchema() != null) {
                                 continue;
                             }
                             LOGGER.info("[RECEIVE_COMMIT_RESPONSE],{}", commitResponse);
@@ -497,10 +697,20 @@ public class TableCoordinator implements Closeable {
                 Snapshot snapshot = table.currentSnapshot();
                 return Optional.ofNullable(snapshot).map(s -> s.summary().get(SNAPSHOT_COMMIT_ID)).map(UUID::fromString);
             } catch (NoSuchTableException ex) {
+                if (coordinatedCreation.getAsBoolean()) {
+                    // A prepared commit cannot be resolved until the original table becomes readable.
+                    throw ex;
+                }
                 return Optional.empty();
             }
         }
 
+    }
+
+    private record SchemaProbeRound(UUID id, int epoch, LogConfig config, List<WorkerOffset> offsets, BitSet completed, long sentAt) {
+    }
+
+    private record CatalogTask(int epoch, LogConfig config, CompletableFuture<Table> result) {
     }
 
     static long watermark(long[] watermarks) {

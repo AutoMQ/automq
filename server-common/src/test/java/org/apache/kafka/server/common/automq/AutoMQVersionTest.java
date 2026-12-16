@@ -51,9 +51,18 @@ public class AutoMQVersionTest {
     public void testStreamArchiveCapabilityStartsAtV6() {
         assertFalse(AutoMQVersion.V5.isStreamArchiveSupported());
         assertTrue(AutoMQVersion.V6.isStreamArchiveSupported());
-        assertSame(AutoMQVersion.V6, AutoMQVersion.LATEST);
         assertSame(Version.V1, AutoMQVersion.V5.s3streamVersion());
         assertSame(Version.V2, AutoMQVersion.V6.s3streamVersion());
+    }
+
+    /** Coordinated creation starts at V7 and reuses the V6 stream format. */
+    @Test
+    public void testCoordinatedS3TablesCreationStartsAtV7() {
+        assertFalse(AutoMQVersion.V6.isCoordinatedS3TablesCreationSupported());
+        assertTrue(AutoMQVersion.V7.isCoordinatedS3TablesCreationSupported());
+        assertSame(AutoMQVersion.V7, AutoMQVersion.from((short) 8));
+        assertSame(AutoMQVersion.V7, AutoMQVersion.LATEST);
+        assertSame(AutoMQVersion.V6.s3streamVersion(), AutoMQVersion.V7.s3streamVersion());
     }
 
     /**

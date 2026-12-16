@@ -42,6 +42,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 public class TableManager implements PartitionLifecycleListener {
     private static final Logger LOGGER = LoggerFactory.getLogger(TableManager.class);
@@ -52,13 +53,17 @@ public class TableManager implements PartitionLifecycleListener {
     private final Set<TopicPartition> tableTopicPartitions = new HashSet<>();
     private final TableWorkers tableWorkers;
     private final KafkaConfig config;
+    private final BooleanSupplier coordinatedCreation;
 
     private final MetadataCache metadataCache;
 
     public TableManager(MetadataCache metadataCache, KafkaConfig config) {
         this.metadataCache = metadataCache;
         this.config = config;
-        this.catalog = new CatalogFactory().newCatalog(config);
+        CatalogType catalogType = CatalogFactory.catalogType(config);
+        this.coordinatedCreation = () -> catalogType == CatalogType.S3_TABLES
+            && metadataCache.autoMQVersion().isCoordinatedS3TablesCreationSupported();
+        this.catalog = new CatalogFactory().newCatalog(config, catalogType);
         if (this.catalog == null) {
             channel = null;
             coordinatorEventLoops = null;
@@ -66,7 +71,7 @@ public class TableManager implements PartitionLifecycleListener {
             return;
         }
         this.channel = new Channel(config);
-        this.tableWorkers = new TableWorkers(catalog, channel, config);
+        this.tableWorkers = new TableWorkers(catalog, channel, config, catalogType, coordinatedCreation);
         this.coordinatorEventLoops = new EventLoop[Math.max(Systems.CPU_CORES / 2, 1)];
         for (int i = 0; i < coordinatorEventLoops.length; i++) {
             this.coordinatorEventLoops[i] = new EventLoop("table-coordinator-" + i);
@@ -102,7 +107,8 @@ public class TableManager implements PartitionLifecycleListener {
                 EventLoop eventLoop = coordinatorEventLoops[Math.abs(topic.hashCode() % coordinatorEventLoops.length)];
                 MetaStream metaStream = ((ElasticLog) (partition.log().get().localLog())).metaStream();
                 //noinspection resource
-                TableCoordinator coordinator = new TableCoordinator(catalog, topic, metaStream, channel, eventLoop, metadataCache, () -> partition.log().get().config());
+                TableCoordinator coordinator = new TableCoordinator(catalog, topic, metaStream, channel, eventLoop, metadataCache,
+                    () -> partition.log().get().config(), coordinatedCreation, () -> leaderEpoch(partition));
                 coordinators.put(partition.topicPartition(), coordinator);
                 coordinator.start();
             }
@@ -112,6 +118,17 @@ public class TableManager implements PartitionLifecycleListener {
         } catch (Throwable e) {
             LOGGER.error("[TABLE_TOPIC_PARTITION_ADD],{}", partition.topicPartition(), e);
         }
+    }
+
+    private int leaderEpoch(Partition partition) {
+        if (!partition.isLeader()) {
+            return -1;
+        }
+        var info = metadataCache.getPartitionInfo(partition.topic(), 0);
+        if (info.isDefined() && info.get().leader() == config.brokerId() && info.get().leaderEpoch() == partition.getLeaderEpoch()) {
+            return info.get().leaderEpoch();
+        }
+        return -1;
     }
 
     @Override
@@ -138,11 +155,13 @@ public class TableManager implements PartitionLifecycleListener {
         }
     }
 
-    public void close() {
+    public synchronized void close() {
         if (catalog == null) {
             return;
         }
         try {
+            coordinators.values().forEach(TableCoordinator::close);
+            coordinators.clear();
             tableWorkers.close();
         } catch (Throwable e) {
             LOGGER.error("[TABLE_MANAGER_CLOSE_FAIL]", e);

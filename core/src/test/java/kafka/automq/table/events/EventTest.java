@@ -19,15 +19,21 @@
 
 package kafka.automq.table.events;
 
+import org.apache.avro.Schema;
+import org.apache.avro.generic.GenericData;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @Tag("S3Unit")
@@ -85,6 +91,51 @@ public class EventTest {
 
         assertEquals(resp1.topicMetric(), resp2.topicMetric());
         assertEquals(resp1.partitionMetrics(), resp2.partitionMetrics());
+    }
+
+    /** Schema probes round-trip the source offsets and Iceberg identifier fields. */
+    @Test
+    void schemaProbeCodec() throws IOException {
+        var schema = new org.apache.iceberg.Schema(List.of(Types.NestedField.required(1, "id", Types.LongType.get())), Set.of(1));
+        var source = new WorkerOffset(1, 2, 3);
+        CommitRequest request = new CommitRequest(UUID.randomUUID(), "topic", CommitRequest.NOOP_SPEC_ID, List.of(source), true);
+        CommitRequest decoded = AvroCodec.<Event>decode(
+            AvroCodec.encode(new Event(1, EventType.COMMIT_REQUEST, request))).payload();
+        assertTrue(decoded.schemaOnly());
+        assertEquals(List.of(source), decoded.offsets());
+
+        CommitResponse response = CommitResponse.schemaProbe(request, Errors.NONE, List.of(source), SchemaParser.toJson(schema));
+        CommitResponse proposal = AvroCodec.<Event>decode(
+            AvroCodec.encode(new Event(2, EventType.COMMIT_RESPONSE, response))).payload();
+        assertEquals(request.commitId(), proposal.commitId());
+        assertEquals(List.of(source), proposal.nextOffsets());
+        assertEquals(Set.of("id"), SchemaParser.fromJson(proposal.proposedSchema()).identifierFieldNames());
+    }
+
+    /** Persisted messages from before schema probing decode with ordinary commit semantics. */
+    @Test
+    void readsLegacyMessagesWithoutSchemaFields() throws IOException {
+        CommitRequest request = new CommitRequest(UUID.randomUUID(), "topic", List.of(new WorkerOffset(1, 2, 3)));
+        CommitRequest decodedRequest = AvroCodec.decode(AvroCodec.encode(legacyRecord(request, "schemaOnly")));
+        assertFalse(decodedRequest.schemaOnly());
+        assertEquals(request.offsets(), decodedRequest.offsets());
+
+        CommitResponse response = CommitResponse.schemaProbe(request, Errors.NONE, request.offsets(), null);
+        CommitResponse decodedResponse = AvroCodec.decode(AvroCodec.encode(legacyRecord(response, "proposedSchema")));
+        assertNull(decodedResponse.proposedSchema());
+        assertEquals(response.nextOffsets(), decodedResponse.nextOffsets());
+    }
+
+    private static GenericData.Record legacyRecord(Payload payload, String omit) {
+        Schema schema = payload.getSchema();
+        List<Schema.Field> fields = schema.getFields().stream().filter(field -> !field.name().equals(omit))
+            .map(field -> new Schema.Field(field, field.schema())).toList();
+        Schema legacy = Schema.createRecord(schema.getName(), schema.getDoc(), schema.getNamespace(), false, fields);
+        GenericData.Record record = new GenericData.Record(legacy);
+        for (Schema.Field field : fields) {
+            record.put(field.name(), payload.get(schema.getField(field.name()).pos()));
+        }
+        return record;
     }
 
     private boolean workOffsetEqual(WorkerOffset o1, WorkerOffset o2) {

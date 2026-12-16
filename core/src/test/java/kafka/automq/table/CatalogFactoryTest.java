@@ -14,6 +14,8 @@ import org.apache.iceberg.util.SerializableMap;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -27,6 +29,7 @@ import static java.util.stream.Collectors.toMap;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
 @TestInstance(PER_CLASS)
@@ -40,6 +43,28 @@ class CatalogFactoryTest {
         QuorumConfig.QUORUM_VOTERS_CONFIG, "2@localhost:9092"
     );
 
+    /**
+     * Existing catalog settings resolve to the types used to select the catalog and scope recovery.
+     */
+    @ParameterizedTest
+    @CsvSource(value = {"tablebucket, S3_TABLES", "glue, GLUE", "hive, HIVE", "nessie, NESSIE", "rest, REST", "'', NULL"}, nullValues = "NULL")
+    void resolvesCatalogType(String configuredType, CatalogType expected) {
+        KafkaConfig config = new KafkaConfig(merge(requiredKafkaConfigProperties, Map.of("automq.table.topic.catalog.type", configuredType)));
+
+        assertEquals(expected, CatalogFactory.catalogType(config));
+    }
+
+    /**
+     * An unsupported catalog setting is rejected before creating a catalog.
+     */
+    @Test
+    void rejectsUnsupportedCatalogType() {
+        KafkaConfig config = new KafkaConfig(merge(requiredKafkaConfigProperties, Map.of("automq.table.topic.catalog.type", "s3_tables")));
+
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> new CatalogFactory().newCatalog(config));
+        assertEquals("Unsupported catalog type: s3_tables", error.getMessage());
+    }
+
     @Test
     void restPassthroughProperties() throws IOException {
         final var restCatalog = new RestCatalogMock();
@@ -51,7 +76,7 @@ class CatalogFactoryTest {
                 // automq specific/enforced (not standard catalog passthrough)
                 "s3.data.buckets", "0@s3://my_bucket?region=us-east-1&endpoint=http://localhost:12345&pathStyle=true"
             )));
-            final var catalog = new CatalogFactory.Builder(config).build();
+            final var catalog = new CatalogFactory().newCatalog(config);
             assertInstanceOf(RESTCatalog.class, catalog).close();
         }
         assertEquals(List.of("GET /v1/config?warehouse=s3://my_bucket/iceberg\nmy-x"), restCatalog.requests());
@@ -67,7 +92,7 @@ class CatalogFactoryTest {
                 "automq.table.topic.catalog.io-impl", FakeS3IO.class.getName(),
                 "s3.data.buckets", "0@s3://my_bucket?region=us-east-1"
             )));
-            final var catalog = new CatalogFactory.Builder(config).build();
+            final var catalog = new CatalogFactory().newCatalog(config);
             assertInstanceOf(RESTCatalog.class, catalog).close();
             assertNull(FakeS3IO.lastS3FileIOProperties().endpoint(), "S3FileIO endpoint should be null when not set - not even empty");
         } finally {

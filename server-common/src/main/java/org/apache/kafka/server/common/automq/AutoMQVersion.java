@@ -46,10 +46,12 @@ public enum AutoMQVersion implements FeatureVersion {
     // Support fast partition reassignment
     // Support Infinite Storage Stream Archive
     // Support Avro-encoded ElasticLog metadata
-    V6((short) 7, MetadataVersion.IBP_3_9_IV0);
+    V6((short) 7, MetadataVersion.IBP_3_9_IV0),
+    // Coordinate S3 Tables creation on the partition-0 leader
+    V7((short) 8, MetadataVersion.IBP_3_9_IV0);
 
     public static final String FEATURE_NAME = "automq.version";
-    public static final AutoMQVersion LATEST = V6;
+    public static final AutoMQVersion LATEST = V7;
 
     private final short level;
     private final Version s3streamVersion;
@@ -158,6 +160,11 @@ public enum AutoMQVersion implements FeatureVersion {
         return isAtLeast(V6);
     }
 
+    /** Returns whether the cluster can coordinate S3 Tables creation on the partition-0 leader. */
+    public boolean isCoordinatedS3TablesCreationSupported() {
+        return isAtLeast(V7);
+    }
+
     public short streamRecordVersion() {
         if (isReassignmentV1Supported()) {
             return 1;
@@ -206,7 +213,7 @@ public enum AutoMQVersion implements FeatureVersion {
         return switch (automqVersion) {
             case 1, 2 -> Version.V0;
             case 3, 4, 5, 6 -> Version.V1;
-            case 7 -> Version.V2;
+            case 7, 8 -> Version.V2;
             default -> throw new IllegalArgumentException("Unknown AutoMQVersion level: " + automqVersion);
         };
     }

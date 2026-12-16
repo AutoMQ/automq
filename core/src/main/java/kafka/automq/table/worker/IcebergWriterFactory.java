@@ -19,11 +19,14 @@
 
 package kafka.automq.table.worker;
 
+import kafka.automq.table.CatalogType;
 import kafka.automq.table.process.RecordProcessorFactory;
 
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
+
+import java.util.function.BooleanSupplier;
 
 public class IcebergWriterFactory implements WriterFactory {
     private final TableIdentifier tableIdentifier;
@@ -32,16 +35,22 @@ public class IcebergWriterFactory implements WriterFactory {
     private final WorkerConfig config;
     private final String topic;
 
-    public IcebergWriterFactory(Catalog catalog, TableIdentifier tableIdentifier, RecordProcessorFactory recordProcessorFactory, WorkerConfig config, String topic) {
+    public IcebergWriterFactory(Catalog catalog, TableIdentifier tableIdentifier, RecordProcessorFactory recordProcessorFactory,
+        WorkerConfig config, String topic, CatalogType catalogType) {
+        this(catalog, tableIdentifier, recordProcessorFactory, config, topic, catalogType, () -> false);
+    }
+
+    IcebergWriterFactory(Catalog catalog, TableIdentifier tableIdentifier, RecordProcessorFactory recordProcessorFactory,
+        WorkerConfig config, String topic, CatalogType catalogType, BooleanSupplier coordinatedCreation) {
         this.topic = topic;
         this.tableIdentifier = tableIdentifier;
-        this.icebergTableManager = new IcebergTableManager(catalog, tableIdentifier, config);
+        this.icebergTableManager = new IcebergTableManager(catalog, tableIdentifier, config, catalogType, coordinatedCreation);
         this.recordProcessorFactory = recordProcessorFactory;
         this.config = config;
     }
 
     @Override
-    public Writer newWriter() {
+    public IcebergWriter newWriter() {
         return new IcebergWriter(icebergTableManager,
             recordProcessorFactory.create(config, topic), config);
     }
@@ -54,5 +63,20 @@ public class IcebergWriterFactory implements WriterFactory {
     @Override
     public void reset() {
         icebergTableManager.reset();
+    }
+
+    @Override
+    public boolean needsTableReplay() {
+        return icebergTableManager.needsTableReplay();
+    }
+
+    @Override
+    public void reloadTable() {
+        icebergTableManager.reloadTable();
+    }
+
+    @Override
+    public void completeTableReplay() {
+        icebergTableManager.completeTableReplay();
     }
 }

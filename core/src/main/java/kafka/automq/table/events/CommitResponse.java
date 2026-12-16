@@ -55,6 +55,7 @@ public class CommitResponse implements Payload {
     private static final byte ICEBERG_MAGIC = 0x01;
 
     private int code;
+    private String proposedSchema;
     private UUID commitId;
     private String topic;
     private List<WorkerOffset> nextOffsets;
@@ -73,6 +74,19 @@ public class CommitResponse implements Payload {
 
     public CommitResponse(Types.StructType partitionType, int code, UUID commitId, String topic,
         List<WorkerOffset> nextOffsets, List<DataFile> dataFiles, List<DeleteFile> deleteFiles, TopicMetric topicMetric, List<PartitionMetric> partitionMetrics) {
+        this(partitionType, code, commitId, topic, nextOffsets, dataFiles, deleteFiles, topicMetric, partitionMetrics, null);
+    }
+
+    /** Builds a probe response. A proposal's sole reported offset identifies its source record. */
+    public static CommitResponse schemaProbe(CommitRequest request, int code, List<WorkerOffset> offsets, String proposedSchema) {
+        return new CommitResponse(Types.StructType.of(), code, request.commitId(), request.topic(), offsets,
+            List.of(), List.of(), TopicMetric.NOOP, List.of(), proposedSchema);
+    }
+
+    private CommitResponse(Types.StructType partitionType, int code, UUID commitId, String topic, List<WorkerOffset> nextOffsets,
+        List<DataFile> dataFiles, List<DeleteFile> deleteFiles, TopicMetric topicMetric, List<PartitionMetric> partitionMetrics,
+        String proposedSchema) {
+        this.proposedSchema = proposedSchema;
         this.code = code;
         this.commitId = commitId;
         this.topic = topic;
@@ -104,6 +118,7 @@ public class CommitResponse implements Payload {
             .name("deleteFiles").type().bytesType().noDefault()
             .name("topicMetric").type(TopicMetric.AVRO_SCHEMA).withDefault(TopicMetric.NOOP)
             .name("partitionMetrics").type().array().items(PartitionMetric.AVRO_SCHEMA).noDefault()
+            .name("proposedSchema").type().optional().stringType()
             .endRecord();
     }
 
@@ -144,6 +159,9 @@ public class CommitResponse implements Payload {
                 //noinspection unchecked
                 this.partitionMetrics = (List<PartitionMetric>) v;
                 break;
+            case 8:
+                this.proposedSchema = v == null ? null : v.toString();
+                break;
             default:
                 // ignore the object, it must be from a newer version of the format
         }
@@ -176,6 +194,8 @@ public class CommitResponse implements Payload {
                 return topicMetric;
             case 7:
                 return partitionMetrics;
+            case 8:
+                return proposedSchema;
             default:
                 throw new IllegalArgumentException("Unknown field index: " + i);
         }
@@ -216,6 +236,11 @@ public class CommitResponse implements Payload {
 
     public List<PartitionMetric> partitionMetrics() {
         return partitionMetrics;
+    }
+
+    /** Returns the Iceberg schema JSON for a schema proposal, if present. */
+    public String proposedSchema() {
+        return proposedSchema;
     }
 
     @Override

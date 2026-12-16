@@ -41,7 +41,7 @@ import java.util.concurrent.TimeUnit;
 @SuppressWarnings({"CyclomaticComplexity", "NPathComplexity"})
 class PartitionWriteTask {
     private static final Logger LOGGER = LoggerFactory.getLogger(PartitionWriteTask.class);
-    private static final AsyncSemaphore READ_LIMITER = new AsyncSemaphore(Systems.CPU_CORES * 100L * 1024 * 1024);
+    static final AsyncSemaphore READ_LIMITER = new AsyncSemaphore(Systems.CPU_CORES * 100L * 1024 * 1024);
     private final long startTimestamp = System.currentTimeMillis();
     final Partition partition;
     final long taskStartOffset;
@@ -51,12 +51,20 @@ class PartitionWriteTask {
 
     public PartitionWriteTask(Partition partition, long startOffset, long endOffset, PartitionWriteTaskContext ctx) {
         this.partition = partition;
-        this.taskStartOffset = Math.max(startOffset, partition.log().get().logStartOffset());
+        this.taskStartOffset = ctx.replayFromCommittedOffset ? startOffset : Math.max(startOffset, partition.log().get().logStartOffset());
         this.endOffset = endOffset;
         this.ctx = ctx;
     }
 
     public CompletableFuture<Void> run() {
+        if (ctx.replayFromCommittedOffset) {
+            long logStartOffset = partition.log().get().logStartOffset();
+            if (taskStartOffset < logStartOffset) {
+                ctx.requireReset = true;
+                LOGGER.error("[TABLE_REPLAY_OFFSET_EXPIRED],{},offset={},logStartOffset={}", partition.topicPartition(), taskStartOffset, logStartOffset);
+                return CompletableFuture.completedFuture(null);
+            }
+        }
         run0(taskStartOffset);
         return cf;
     }
@@ -66,7 +74,7 @@ class PartitionWriteTask {
         // limit the read direct memory usage.
         READ_LIMITER.acquire(readSize, () -> {
             CompletableFuture<Void> readReleaseCf = new CompletableFuture<>();
-            readAsync(startOffset, readSize)
+            readAsync(partition, startOffset, readSize)
                 .thenCompose(rst -> ctx.eventLoop.execute(() -> handleReadResult(startOffset, rst), ctx.priority))
                 .exceptionally(ex -> {
                     ctx.requireReset = true;
@@ -78,7 +86,7 @@ class PartitionWriteTask {
         }, ctx.eventLoop);
     }
 
-    private CompletableFuture<FetchDataInfo> readAsync(long startOffset, int readSize) {
+    static CompletableFuture<FetchDataInfo> readAsync(Partition partition, long startOffset, int readSize) {
         try {
             ReadHint.markReadAll();
             // FIXME: wrap readAsync the exception in the future.
@@ -170,7 +178,7 @@ class PartitionWriteTask {
         }
     }
 
-    private static void releaseRecords(FetchDataInfo result) {
+    static void releaseRecords(FetchDataInfo result) {
         if (result.records instanceof PooledResource records) {
             records.release();
         }

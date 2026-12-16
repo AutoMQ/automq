@@ -139,6 +139,10 @@ public class WorkerConfig {
         return config.tableTopicIcebergAutoCreateProperties;
     }
 
+    LogConfig logConfig() {
+        return config;
+    }
+
     public void refresh() {
         this.config = log.config();
     }
