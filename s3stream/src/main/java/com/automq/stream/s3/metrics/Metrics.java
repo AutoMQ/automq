@@ -48,18 +48,23 @@ public class Metrics {
     private static final String P50_METRIC_NAME_SUFFIX = "_50p";
     private static final String P99_METRIC_NAME_SUFFIX = "_99p";
     private static final String MAX_METRIC_NAME_SUFFIX = "_max";
-    private Meter meter;
-    private MetricsConfig globalConfig;
+    private volatile Meter meter;
+    private volatile MetricsConfig globalConfig;
     private final Queue<Setup> waitingSetups = new ConcurrentLinkedQueue<>();
 
     public static Metrics instance() {
         return INSTANCE;
     }
 
-    public synchronized void setup(Meter meter, MetricsConfig metricsConfig) {
-        this.meter = meter;
-        this.globalConfig = metricsConfig;
-        setup0();
+    public void setup(Meter meter, MetricsConfig metricsConfig) {
+        synchronized (this) {
+            this.globalConfig = metricsConfig;
+            this.meter = meter;
+        }
+        Setup setup;
+        while ((setup = waitingSetups.poll()) != null) {
+            setup.setup();
+        }
     }
 
     public HistogramBundle histogram(String name, String desc, String unit) {
@@ -86,17 +91,21 @@ public class Metrics {
         return new DoubleGaugeBundle(name, desc, unit);
     }
 
-    private synchronized void setup0() {
-        if (meter == null) {
-            return;
-        }
-        for (; ; ) {
-            Setup setup = waitingSetups.poll();
-            if (setup == null) {
-                break;
+    /**
+     * Sets up a new metric, or queues it until {@link #setup} provides the meter.
+     * Setups never run under the Metrics monitor, and a metric created after setup is set up
+     * by its creating thread. A setup can call into its owner class (a LazyLongCounter factory
+     * lambda), so running it under a shared lock, or on a thread that is initializing another
+     * metrics owner class, deadlocks against that owner's static initializer.
+     */
+    private void registerSetup(Setup setup) {
+        synchronized (this) {
+            if (meter == null) {
+                waitingSetups.add(setup);
+                return;
             }
-            setup.setup();
         }
+        setup.setup();
     }
 
     interface Setup {
@@ -120,8 +129,7 @@ public class Metrics {
             this.name = name;
             this.desc = desc;
             this.unit = unit;
-            waitingSetups.add(this);
-            setup0();
+            registerSetup(this);
         }
 
         public synchronized DeltaHistogram histogram(MetricsLevel level, Attributes attributes) {
@@ -235,8 +243,7 @@ public class Metrics {
             this.name = name;
             this.desc = desc;
             this.unit = unit;
-            waitingSetups.add(this);
-            setup0();
+            registerSetup(this);
         }
 
         public LongCounter register(MetricsLevel level, Attributes attributes) {
@@ -307,8 +314,7 @@ public class Metrics {
             this.name = name;
             this.desc = desc;
             this.unit = unit;
-            waitingSetups.add(this);
-            setup0();
+            registerSetup(this);
         }
 
         public ObservableLongCounter register(MetricsLevel level, Attributes attributes,
@@ -409,8 +415,7 @@ public class Metrics {
             this.name = name;
             this.desc = desc;
             this.unit = unit;
-            waitingSetups.add(this);
-            setup0();
+            registerSetup(this);
         }
 
         public LongGauge register(MetricsLevel level, Attributes attributes) {
@@ -550,8 +555,7 @@ public class Metrics {
             this.name = name;
             this.desc = desc;
             this.unit = unit;
-            waitingSetups.add(this);
-            setup0();
+            registerSetup(this);
         }
 
         public DoubleGauge register(MetricsLevel level, Attributes attributes) {
@@ -684,8 +688,7 @@ public class Metrics {
         @SuppressWarnings("this-escape")
         public LazyLongCounter(Function<Meter, io.opentelemetry.api.metrics.LongCounter> newFunc) {
             this.newFunc = newFunc;
-            waitingSetups.add(this);
-            setup0();
+            registerSetup(this);
         }
 
         @Override
