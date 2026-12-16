@@ -7,6 +7,8 @@ import org.apache.kafka.server.config.KRaftConfigs;
 
 import com.sun.net.httpserver.HttpServer;
 
+import org.apache.hadoop.hive.conf.HiveConf;
+import org.apache.hadoop.hive.metastore.HiveMetaStoreClient;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
 import org.apache.iceberg.inmemory.InMemoryFileIO;
 import org.apache.iceberg.rest.RESTCatalog;
@@ -39,6 +41,14 @@ class CatalogFactoryTest {
         KRaftConfigs.PROCESS_ROLES_CONFIG, "controller",
         QuorumConfig.QUORUM_VOTERS_CONFIG, "2@localhost:9092"
     );
+
+    /**
+     * Resolving the Hive client constructor must link against the runtime Thrift transport classes.
+     */
+    @Test
+    void hiveClientLinksWithRuntimeThrift() throws NoSuchMethodException {
+        HiveMetaStoreClient.class.getConstructor(HiveConf.class);
+    }
 
     @Test
     void restPassthroughProperties() throws IOException {
