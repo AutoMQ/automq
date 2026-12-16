@@ -21,6 +21,9 @@ package com.automq.stream.s3.metrics;
 
 import com.automq.stream.s3.metrics.wrapper.DeltaHistogram;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -42,6 +45,7 @@ import io.opentelemetry.api.metrics.ObservableLongMeasurement;
 import io.opentelemetry.context.Context;
 
 public class Metrics {
+    private static final Logger LOGGER = LoggerFactory.getLogger(Metrics.class);
     private static final Metrics INSTANCE = new Metrics();
     private static final String SUM_METRIC_NAME_SUFFIX = "_sum";
     private static final String COUNT_METRIC_NAME_SUFFIX = "_count";
@@ -61,9 +65,14 @@ public class Metrics {
             this.globalConfig = metricsConfig;
             this.meter = meter;
         }
+        // Nothing else drains the queue, so one failing setup must not leave the rest as no-ops.
         Setup setup;
         while ((setup = waitingSetups.poll()) != null) {
-            setup.setup();
+            try {
+                setup.setup();
+            } catch (Throwable e) {
+                LOGGER.error("Failed to set up metric {}", setup, e);
+            }
         }
     }
 

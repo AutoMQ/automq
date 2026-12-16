@@ -29,6 +29,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
@@ -107,6 +108,24 @@ class MetricsSetupTest {
         }).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
         assertSame(creator, setupThread.get());
+    }
+
+    /** A failing queued setup must not stop setup() from setting up the metrics queued after it. */
+    @Test
+    void failingQueuedSetupShouldNotSkipLaterSetups() throws Exception {
+        Metrics metrics = newMetrics();
+        AtomicBoolean laterSetUp = new AtomicBoolean(false);
+        metrics.counter(meter -> {
+            throw new IllegalStateException("factory failed");
+        });
+        metrics.counter(meter -> {
+            laterSetUp.set(true);
+            return meter.counterBuilder("later_counter").build();
+        });
+
+        metrics.setup(meter(), new MetricsConfig());
+
+        assertTrue(laterSetUp.get());
     }
 
     private Function<Meter, LongCounter> blockingFactory(CountDownLatch inCallback) {
