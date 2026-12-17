@@ -20,7 +20,9 @@
 package kafka.automq.table;
 
 import kafka.automq.AutoMQConfig;
+import kafka.automq.table.events.AvroCodec;
 import kafka.automq.table.events.CommitResponse;
+import kafka.automq.table.events.Envelope;
 import kafka.automq.table.events.Errors;
 import kafka.automq.table.events.Event;
 import kafka.automq.table.events.EventType;
@@ -29,12 +31,17 @@ import kafka.automq.table.events.WorkerOffset;
 import kafka.server.KafkaConfig;
 import kafka.utils.TestUtils;
 
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.Callback;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.PartitionInfo;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.internals.Topic;
 import org.apache.kafka.common.record.AbstractRecords;
 import org.apache.kafka.common.record.CompressionType;
@@ -49,7 +56,9 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -57,9 +66,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @Tag("S3Unit")
@@ -108,6 +122,69 @@ class ChannelTest {
             new Channel(KafkaConfig.fromProps(brokerProps));
             assertEquals(1, producers.constructed().size());
         }
+    }
+
+    /** Both subscriptions use a short poll, the OS receive buffer and a 20 MiB partition fetch target. */
+    @Test
+    void testConsumerSettings() {
+        String dataTopic = Topic.TABLE_TOPIC_DATA_TOPIC_NAME;
+        try (var producers = mockConstruction(KafkaProducer.class, (producer, context) -> {
+            Properties producerProps = (Properties) context.arguments().get(0);
+            assertFalse(producerProps.containsKey(ConsumerConfig.RECEIVE_BUFFER_CONFIG));
+            assertFalse(producerProps.containsKey(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG));
+            when(producer.partitionsFor(dataTopic)).thenReturn(List.of(
+                new PartitionInfo(dataTopic, 0, null, new Node[0], new Node[0]),
+                new PartitionInfo(dataTopic, 1, null, new Node[0], new Node[0])));
+        }); var consumers = mockConstruction(KafkaConsumer.class, (consumer, context) -> {
+            ConsumerConfig config = new ConsumerConfig((Properties) context.arguments().get(0));
+            String group = context.getCount() == 1 ? "automq-table-control-consumer" : "automq-table-data-consumer";
+            assertEquals(group, config.getString(ConsumerConfig.GROUP_ID_CONFIG));
+            assertFalse(config.getBoolean(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG));
+            assertEquals(-1, config.getInt(ConsumerConfig.RECEIVE_BUFFER_CONFIG));
+            assertEquals(20 * MIB, config.getInt(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG));
+            when(consumer.poll(any(Duration.class))).thenReturn(ConsumerRecords.empty());
+        })) {
+            Channel channel = new Channel(KafkaConfig.fromProps(TestUtils.createDummyBrokerConfig()));
+            assertNull(channel.subscribeControl().poll());
+            assertNull(channel.subscribeData("a", Channel.LATEST_OFFSET).poll());
+            assertNull(channel.subscribeData("a", 41L).poll());
+
+            TopicPartition partition = new TopicPartition(dataTopic, 1);
+            verify(consumers.constructed().get(0)).assign(List.of(new TopicPartition(Topic.TABLE_TOPIC_CONTROL_TOPIC_NAME, 0)));
+            verify(consumers.constructed().get(1)).assign(List.of(partition));
+            verify(consumers.constructed().get(1)).seekToEnd(List.of(partition));
+            verify(consumers.constructed().get(2)).assign(List.of(partition));
+            verify(consumers.constructed().get(2)).seek(partition, 41L);
+            consumers.constructed().forEach(consumer -> verify(consumer).poll(Duration.ofMillis(10)));
+        }
+    }
+
+    /** A large response and the next record from the same fetch drain in offset order without an extra poll. */
+    @Test
+    void testLargeCommitResponseDrainsBufferedRecords() throws Exception {
+        String topic = "events-backfill";
+        byte[] encoded = AvroCodec.encode(largeCommitResponse(topic));
+        assertTrue(encoded.length > MIB);
+        TopicPartition partition = new TopicPartition(Topic.TABLE_TOPIC_DATA_TOPIC_NAME, 0);
+        ConsumerRecords<byte[], byte[]> batch = new ConsumerRecords<>(Map.of(partition, List.of(
+            new ConsumerRecord<>(partition.topic(), 0, 41L, null, encoded),
+            new ConsumerRecord<>(partition.topic(), 0, 42L, null, encoded))));
+        Duration timeout = Duration.ofMillis(10);
+        KafkaConsumer<byte[], byte[]> consumer = mock();
+        when(consumer.poll(any(Duration.class))).thenReturn(batch).thenReturn(ConsumerRecords.empty());
+        Channel.SubChannel data = new Channel.KafkaConsumerSubChannel(consumer);
+
+        Envelope first = data.poll();
+        assertEquals(41L, first.offset());
+        CommitResponse response = first.event().payload();
+        assertEquals(new UUID(0, 1), response.commitId());
+        assertEquals(8192, response.dataFiles().size());
+        assertEquals(42L, data.poll().offset());
+        verify(consumer).poll(timeout);
+        assertNull(data.poll());
+        verify(consumer, times(2)).poll(timeout);
+        data.close();
+        verify(consumer).close();
     }
 
     private Event largeCommitResponse(String topic) {
