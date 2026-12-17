@@ -24,6 +24,7 @@ import java.util.concurrent.ExecutorService;
 
 class PartitionWriteTaskContext {
     boolean requireReset;
+    boolean replayFromCommittedOffset;
     CompletableFuture<Void> lastFlushCf;
 
     final Writer writer;
