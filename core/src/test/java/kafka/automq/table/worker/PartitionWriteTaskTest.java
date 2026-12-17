@@ -51,6 +51,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -119,6 +120,22 @@ class PartitionWriteTaskTest {
         verify(writer, times(2)).write(eq(PARTITION_ID), any());
         assertFalse(context.requireReset);
         verifyBatchClosedBeforeFetchRelease();
+    }
+
+    /**
+     * Recovery requests a reset when retention has removed its committed start offset.
+     */
+    @Test
+    void replayRejectsExpiredStartOffset() {
+        Partition partition = TestUtils.partition(PARTITION_ID, 0);
+        when(partition.log().get().logStartOffset()).thenReturn(START_OFFSET + 1);
+        PartitionWriteTaskContext context = new PartitionWriteTaskContext(writer, null, null, null, 0);
+        context.replayFromCommittedOffset = true;
+
+        new PartitionWriteTask(partition, START_OFFSET, END_OFFSET, context).run().join();
+
+        assertTrue(context.requireReset);
+        verify(partition.log().get(), never()).readAsync(anyLong(), anyInt(), any(), eq(true));
     }
 
     private PartitionWriteTaskContext runTask() throws Exception {
