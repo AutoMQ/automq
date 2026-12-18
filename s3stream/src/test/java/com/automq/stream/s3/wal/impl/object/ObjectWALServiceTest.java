@@ -29,6 +29,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -42,6 +43,7 @@ import io.netty.buffer.Unpooled;
 
 import static com.automq.stream.s3.wal.common.RecordHeader.RECORD_HEADER_SIZE;
 import static com.automq.stream.s3.wal.impl.object.RecoverIterator.getContinuousFromTrimOffset;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -335,6 +337,60 @@ public class ObjectWALServiceTest {
             wal.trim(appendCfList.get(trimIndex).get().recordOffset()).get();
             wal.shutdownGracefully();
         }
+    }
+
+    /** Recovery removes all late uploads from a fenced epoch and preserves the newer epoch's records. */
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    public void testRecoverWithOverlappingEpochs(int version) throws IOException {
+        ObjectWALConfig oldConfig = ObjectWALConfig.builder().withVersion(version).withEpoch(1L).build();
+        ObjectWALConfig config = ObjectWALConfig.builder().withVersion(version).withEpoch(2L).build();
+        long overlapOffset = writeRecoveryObject(oldConfig, 0, 100L);
+        long oldTailOffset = writeRecoveryObject(oldConfig, overlapOffset, 901L);
+        writeRecoveryObject(oldConfig, oldTailOffset, 902L);
+        String prefix = ObjectUtils.nodePrefix(config.clusterId(), config.nodeId());
+        List<WALObject> oldObjects = ObjectUtils.parse(objectStorage.list(prefix).join());
+        Set<String> obsoletePaths = Set.of(oldObjects.get(1).path(), oldObjects.get(2).path());
+
+        long secondOffset = writeRecoveryObject(config, overlapOffset, 101L);
+        long thirdOffset = writeRecoveryObject(config, secondOffset, 102L);
+        writeRecoveryObject(config, thirdOffset, 103L);
+        acquire(config);
+        ObjectWALService wal = new ObjectWALService(time, objectStorage, config);
+        List<RecoverResult> records = new ArrayList<>();
+        try {
+            wal.start();
+            wal.recover().forEachRemaining(records::add);
+
+            assertEquals(List.of(100L, 101L, 102L, 103L),
+                records.stream().map(each -> each.record().getBaseOffset()).toList());
+            assertEquals(List.of(0L, overlapOffset, secondOffset, thirdOffset),
+                records.stream().map(each -> DefaultRecordOffset.of(each.recordOffset()).offset()).toList());
+            assertEquals(List.of(1L, 2L, 2L, 2L),
+                records.stream().map(each -> DefaultRecordOffset.of(each.recordOffset()).epoch()).toList());
+            await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertEquals(obsoletePaths, objectStorage.getDeleteObjectKeys()));
+            assertEquals(4, objectStorage.list(prefix).join().size());
+        } finally {
+            records.forEach(each -> each.record().release());
+            wal.shutdownGracefully();
+        }
+    }
+
+    private long writeRecoveryObject(ObjectWALConfig config, long startOffset, long baseOffset) {
+        StreamRecordBatch record = StreamRecordBatch.of(233L, 0, baseOffset, 1,
+            Unpooled.wrappedBuffer(new byte[] {1}), DefaultByteBufSupplier.INSTANCE);
+        if (config.version() == 0) {
+            return writeV0Object(config, record.encoded(), startOffset);
+        }
+        ByteBuf data = addRecordHeader(record.encoded(), startOffset);
+        long result = startOffset + ObjectUtils.DATA_FILE_ALIGN_SIZE;
+        String path = ObjectUtils.genShardedObjectPathV1(ObjectUtils.nodePrefix(config.clusterId(), config.nodeId()),
+            config.epoch(), startOffset, result);
+        WALObjectHeader header = new WALObjectHeader(startOffset, data.readableBytes(), 0,
+            config.nodeId(), config.epoch(), -1);
+        objectStorage.write(new ObjectStorage.WriteOptions(), path, Unpooled.wrappedBuffer(header.marshal(), data)).join();
+        return result;
     }
 
     /** Reset preserves monotonic offsets across restarts in both write layouts. */
