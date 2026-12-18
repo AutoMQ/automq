@@ -23,11 +23,13 @@ import com.automq.stream.s3.TestUtils;
 import com.automq.stream.s3.metadata.S3ObjectMetadata;
 import com.automq.stream.s3.metadata.S3ObjectType;
 import com.automq.stream.s3.objects.ObjectAttributes;
+import com.automq.stream.utils.FutureUtil;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
@@ -44,6 +46,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
@@ -69,7 +72,9 @@ import software.amazon.awssdk.services.s3.model.UploadPartResponse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -510,6 +515,211 @@ class MultiPartWriterTest {
         assertThrows(IllegalArgumentException.class, () -> new MultiPartWriter(
             ObjectStorage.WriteOptions.DEFAULT, storage, "invalid", (long) Integer.MAX_VALUE + 1));
         verifyNoInteractions(storage);
+    }
+
+    /**
+     * Creating an upload can fail before or after writes; final buffered parts and submitted parts retain no data.
+     */
+    @ParameterizedTest(name = "immediateFailure={0}, bufferedFinalPart={1}")
+    @CsvSource({"true, true", "false, true", "true, false", "false, false"})
+    void testCreateMultipartUploadFailureReleasesParts(boolean immediateFailure, boolean bufferedFinalPart) {
+        ObjectStorage storage = mock(ObjectStorage.class);
+        ObjectStorage.WriteOptions options = ObjectStorage.WriteOptions.DEFAULT.copy();
+        IllegalStateException failure = new IllegalStateException("create failed");
+        CompletableFuture<String> uploadId = new CompletableFuture<>();
+        if (immediateFailure) {
+            uploadId.completeExceptionally(failure);
+        }
+        when(storage.createMultipartUpload(options, "target")).thenReturn(uploadId);
+        writer = new MultiPartWriter(options, storage, "target", 4, bufferedFinalPart ? 16 : 4);
+        List<ByteBuf> buffers = new ArrayList<>();
+        List<CompletableFuture<Void>> writes = new ArrayList<>();
+        try {
+            int partCount = bufferedFinalPart ? 1 : 3;
+            for (int i = 0; i < partCount; i++) {
+                ByteBuf data = Unpooled.buffer(8).writeZero(8);
+                buffers.add(data);
+                writes.add(writer.write(data));
+            }
+            CompletableFuture<Void> close = writer.close();
+            CompletableFuture<Void> release = writer.release();
+            if (!immediateFailure) {
+                assertFalse(close.isDone());
+                assertFalse(release.isDone());
+                for (CompletableFuture<Void> each : writes) {
+                    assertFalse(each.isDone());
+                }
+                uploadId.completeExceptionally(failure);
+            }
+
+            for (CompletableFuture<Void> each : writes) {
+                assertFailedWith(failure, each);
+            }
+            assertFailedWith(failure, close);
+            assertFailedWith(failure, release);
+            for (ByteBuf each : buffers) {
+                assertEquals(0, each.refCnt());
+            }
+            verify(storage, never()).uploadPart(any(), anyString(), anyString(), anyInt(), any());
+            verify(storage, never()).completeMultipartUpload(any(), anyString(), anyString(), any());
+        } finally {
+            uploadId.completeExceptionally(failure);
+            buffers.forEach(MultiPartWriterTest::releaseIfRetained);
+        }
+    }
+
+    /**
+     * A failed upload ID cannot release a part while its range read and the following buffered write are pending.
+     */
+    @Test
+    void testCreateFailureWaitsForPendingRangeReadBeforeReleasingPart() {
+        ObjectStorage storage = mock(ObjectStorage.class);
+        ObjectStorage.WriteOptions options = ObjectStorage.WriteOptions.DEFAULT.copy().bucketId((short) 1);
+        IllegalStateException failure = new IllegalStateException("create failed");
+        CompletableFuture<String> uploadId = new CompletableFuture<>();
+        CompletableFuture<ByteBuf> read = new CompletableFuture<>();
+        when(storage.createMultipartUpload(options, "target")).thenReturn(uploadId);
+        when(storage.rangeRead(any(), anyString(), eq(0L), eq(4L))).thenReturn(read);
+        writer = new MultiPartWriter(options, storage, "target", 16, 16);
+        S3ObjectMetadata source = new S3ObjectMetadata(1, ObjectAttributes.builder().bucket((short) 2).build().attributes());
+        ByteBuf first = Unpooled.buffer(4).writeInt(1);
+        ByteBuf copied = Unpooled.buffer(4).writeInt(2);
+        ByteBuf following = Unpooled.buffer(4).writeInt(3);
+        try {
+            CompletableFuture<Void> firstWrite = writer.write(first);
+            writer.copyWrite(source, 0, 4);
+            CompletableFuture<Void> followingWrite = writer.write(following);
+            CompletableFuture<Void> close = writer.close();
+            CompletableFuture<Void> release = writer.release();
+            uploadId.completeExceptionally(failure);
+
+            assertFailedWith(failure, close);
+            assertFalse(firstWrite.isDone());
+            assertFalse(followingWrite.isDone());
+            assertFalse(release.isDone());
+            assertEquals(1, first.refCnt());
+            assertEquals(1, following.refCnt());
+            read.complete(copied);
+
+            assertFailedWith(failure, firstWrite);
+            assertFailedWith(failure, followingWrite);
+            assertFailedWith(failure, release);
+            assertEquals(0, first.refCnt());
+            assertEquals(0, copied.refCnt());
+            assertEquals(0, following.refCnt());
+            verify(storage, never()).uploadPart(any(), anyString(), anyString(), anyInt(), any());
+        } finally {
+            uploadId.completeExceptionally(failure);
+            read.complete(copied);
+            releaseIfRetained(first);
+            releaseIfRetained(copied);
+            releaseIfRetained(following);
+        }
+    }
+
+    /** A failed range read still releases previously buffered data and writes queued behind that read. */
+    @Test
+    void testRangeReadFailureReleasesPartAndFollowingWrite() {
+        ObjectStorage storage = mock(ObjectStorage.class);
+        ObjectStorage.WriteOptions options = ObjectStorage.WriteOptions.DEFAULT.copy().bucketId((short) 1);
+        IllegalStateException failure = new IllegalStateException("read failed");
+        CompletableFuture<ByteBuf> read = new CompletableFuture<>();
+        when(storage.createMultipartUpload(options, "target")).thenReturn(CompletableFuture.completedFuture("upload"));
+        when(storage.rangeRead(any(), anyString(), eq(0L), eq(4L))).thenReturn(read);
+        writer = new MultiPartWriter(options, storage, "target", 16, 16);
+        S3ObjectMetadata source = new S3ObjectMetadata(1, ObjectAttributes.builder().bucket((short) 2).build().attributes());
+        ByteBuf first = Unpooled.buffer(4).writeInt(1);
+        ByteBuf following = Unpooled.buffer(4).writeInt(2);
+        try {
+            CompletableFuture<Void> firstWrite = writer.write(first);
+            writer.copyWrite(source, 0, 4);
+            CompletableFuture<Void> followingWrite = writer.write(following);
+            CompletableFuture<Void> close = writer.close();
+            CompletableFuture<Void> release = writer.release();
+            read.completeExceptionally(failure);
+
+            assertFailedWith(failure, firstWrite);
+            assertFailedWith(failure, followingWrite);
+            assertFailedWith(failure, close);
+            assertFailedWith(failure, release);
+            assertEquals(0, first.refCnt());
+            assertEquals(0, following.refCnt());
+            verify(storage, never()).uploadPart(any(), anyString(), anyString(), anyInt(), any());
+        } finally {
+            read.completeExceptionally(failure);
+            releaseIfRetained(first);
+            releaseIfRetained(following);
+        }
+    }
+
+    /** Releasing an unsubmitted part frees its data without handing ownership to storage. */
+    @Test
+    void testReleaseFreesUnsubmittedPart() {
+        ObjectStorage storage = mock(ObjectStorage.class);
+        ObjectStorage.WriteOptions options = ObjectStorage.WriteOptions.DEFAULT.copy();
+        when(storage.createMultipartUpload(options, "target")).thenReturn(CompletableFuture.completedFuture("upload"));
+        writer = new MultiPartWriter(options, storage, "target", 16, 16);
+        ByteBuf data = Unpooled.buffer(4).writeInt(1);
+        try {
+            CompletableFuture<Void> write = writer.write(data);
+            assertFalse(write.isDone());
+            writer.release().join();
+
+            assertEquals(0, data.refCnt());
+            verify(storage, never()).uploadPart(any(), anyString(), anyString(), anyInt(), any());
+        } finally {
+            releaseIfRetained(data);
+        }
+    }
+
+    /** Once uploadPart owns a buffer, upload failure releases only storage's reference, not a retained observer. */
+    @Test
+    void testUploadPartFailureDoesNotReleaseStorageOwnedBufferTwice() {
+        ObjectStorage storage = mock(ObjectStorage.class);
+        ObjectStorage.WriteOptions options = ObjectStorage.WriteOptions.DEFAULT.copy();
+        IllegalStateException failure = new IllegalStateException("upload failed");
+        CompletableFuture<ObjectStorage.ObjectStorageCompletedPart> upload = new CompletableFuture<>();
+        AtomicReference<ByteBuf> submittedPart = new AtomicReference<>();
+        when(storage.createMultipartUpload(options, "target")).thenReturn(CompletableFuture.completedFuture("upload"));
+        when(storage.uploadPart(eq(options), eq("target"), eq("upload"), eq(1), any())).thenAnswer(invocation -> {
+            ByteBuf data = invocation.getArgument(4);
+            submittedPart.set(data.retain());
+            return upload.whenComplete((nil, ex) -> data.release());
+        });
+        writer = new MultiPartWriter(options, storage, "target", 4, 4);
+        ByteBuf data = Unpooled.buffer(8).writeZero(8);
+        try {
+            CompletableFuture<Void> write = writer.write(data);
+            CompletableFuture<Void> close = writer.close();
+            CompletableFuture<Void> release = writer.release();
+            assertEquals(2, submittedPart.get().refCnt());
+            upload.completeExceptionally(failure);
+
+            assertFailedWith(failure, write);
+            assertFailedWith(failure, close);
+            assertFailedWith(failure, release);
+            assertEquals(1, submittedPart.get().refCnt());
+            submittedPart.get().release();
+            assertEquals(0, data.refCnt());
+            verify(storage).uploadPart(eq(options), eq("target"), eq("upload"), eq(1), any());
+        } finally {
+            upload.completeExceptionally(failure);
+            if (submittedPart.get() != null) {
+                releaseIfRetained(submittedPart.get());
+            }
+            releaseIfRetained(data);
+        }
+    }
+
+    private static void assertFailedWith(Throwable failure, CompletableFuture<?> future) {
+        assertTrue(future.isCompletedExceptionally());
+        assertSame(failure, FutureUtil.cause(assertThrows(CompletionException.class, future::join)));
+    }
+
+    private static void releaseIfRetained(ByteBuf data) {
+        if (data.refCnt() > 0) {
+            data.release();
+        }
     }
 
     private static String md5Base64(ByteBuf data) {
