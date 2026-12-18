@@ -1073,7 +1073,9 @@ project(':core') {
 
     // > hive ext start
     implementation 'org.apache.iceberg:iceberg-hive-metastore:1.6.1'
-    implementation('org.apache.hive:hive-metastore:3.1.3') {
+    implementation('org.apache.hive:hive-metastore:2.3.10') {
+      // Hive 2 pulls ORC 1.3.4, which lacks the nohive classifier required by Iceberg.
+      exclude group: "org.apache.orc", module: "orc-core"
       // Remove useless dependencies (copy from iceberg-kafka-connect)
       exclude group: "org.apache.avro", module: "avro"
       exclude group: "org.slf4j", module: "slf4j-log4j12"
