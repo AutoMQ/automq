@@ -27,6 +27,7 @@ import com.automq.stream.s3.model.StreamRecordBatch;
 import com.automq.stream.s3.operator.MemoryObjectStorage;
 import com.automq.stream.s3.operator.ObjectStorage;
 import com.automq.stream.s3.operator.ObjectStorage.WriteOptions;
+import com.automq.stream.utils.FutureUtil;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -34,14 +35,24 @@ import org.mockito.Mockito;
 
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.util.IllegalReferenceCountException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 @Tag("S3Unit")
 public class ObjectReaderTest {
@@ -190,6 +201,102 @@ public class ObjectReaderTest {
             ),
             info.indexBlock().streamOffsetRanges()
         );
+    }
+
+    /**
+     * Given a reader closed while its index block is still loading, when the load succeeds, then the future already
+     * handed to callers completes and the loaded index block is released.
+     */
+    @Test
+    public void testCloseWhileLoadingReleasesIndexBlock() throws Exception {
+        ByteBuf object = objectWithIndexBlock(1);
+        ObjectStorage objectStorage = mock(ObjectStorage.class);
+        CompletableFuture<ByteBuf> rangeReadCf = new CompletableFuture<>();
+        when(objectStorage.rangeRead(any(), anyString(), anyLong(), anyLong())).thenReturn(rangeReadCf);
+
+        ObjectReader reader = ObjectReader.reader(new S3ObjectMetadata(1L, object.readableBytes(), S3ObjectType.STREAM), objectStorage);
+        CompletableFuture<ObjectReader.BasicObjectInfo> infoCf = reader.basicObjectInfo();
+        reader.close();
+        assertFalse(infoCf.isDone());
+
+        rangeReadCf.complete(object);
+
+        ObjectReader.BasicObjectInfo info = infoCf.get(1, TimeUnit.SECONDS);
+        assertThrows(IllegalReferenceCountException.class, () -> info.indexBlock().get(0));
+        assertEquals(0, object.refCnt());
+    }
+
+    /**
+     * Given a reader closed while its index block is still loading, when the load fails, then the future already handed
+     * to callers fails with the storage error instead of never completing.
+     */
+    @Test
+    public void testCloseWhileLoadingPropagatesFailure() {
+        ObjectStorage objectStorage = mock(ObjectStorage.class);
+        CompletableFuture<ByteBuf> rangeReadCf = new CompletableFuture<>();
+        when(objectStorage.rangeRead(any(), anyString(), anyLong(), anyLong())).thenReturn(rangeReadCf);
+
+        ObjectReader reader = ObjectReader.reader(new S3ObjectMetadata(1L, 1024, S3ObjectType.STREAM), objectStorage);
+        CompletableFuture<ObjectReader.BasicObjectInfo> infoCf = reader.basicObjectInfo();
+        reader.close();
+        IllegalStateException failure = new IllegalStateException("mock storage failure");
+        rangeReadCf.completeExceptionally(failure);
+
+        ExecutionException ex = assertThrows(ExecutionException.class, () -> infoCf.get(1, TimeUnit.SECONDS));
+        assertEquals(failure, FutureUtil.cause(ex));
+    }
+
+    /**
+     * Given an index block larger than the first guessed read, when the reader is closed before the corrected read
+     * completes, then both tail buffers and the loaded index block are released.
+     */
+    @Test
+    public void testCloseWhileReloadingLargeIndexBlock() throws Exception {
+        ByteBuf object = objectWithIndexBlock(1024);
+        int objectSize = object.readableBytes();
+        ObjectStorage objectStorage = mock(ObjectStorage.class);
+        CompletableFuture<ByteBuf> firstReadCf = new CompletableFuture<>();
+        CompletableFuture<ByteBuf> secondReadCf = new CompletableFuture<>();
+        when(objectStorage.rangeRead(any(), anyString(), anyLong(), anyLong())).thenReturn(firstReadCf);
+        when(objectStorage.rangeRead(any(), anyString(), eq(0L), anyLong())).thenReturn(secondReadCf);
+
+        ObjectReader reader = ObjectReader.reader(new S3ObjectMetadata(1L, objectSize, S3ObjectType.STREAM), objectStorage);
+        CompletableFuture<ObjectReader.BasicObjectInfo> infoCf = reader.basicObjectInfo();
+        ByteBuf tail = object.copy(objectSize - 8192, 8192);
+        firstReadCf.complete(tail);
+        assertEquals(0, tail.refCnt());
+        assertFalse(infoCf.isDone());
+        reader.close();
+        secondReadCf.complete(object);
+
+        ObjectReader.BasicObjectInfo info = infoCf.get(1, TimeUnit.SECONDS);
+        assertThrows(IllegalReferenceCountException.class, () -> info.indexBlock().get(0));
+        assertEquals(0, object.refCnt());
+    }
+
+    /**
+     * Given an object tail whose footer magic is invalid, when it is parsed, then parsing fails and still releases the
+     * buffer it took ownership of.
+     */
+    @Test
+    public void testParseReleasesBufferOnInvalidFooter() {
+        ByteBuf tail = Unpooled.buffer().writeZero(1024);
+        S3ObjectMetadata metadata = new S3ObjectMetadata(1L, 1024, S3ObjectType.STREAM);
+
+        assertThrows(ObjectReader.ObjectParseException.class, () -> ObjectReader.BasicObjectInfo.parse(tail, metadata));
+        assertEquals(0, tail.refCnt());
+    }
+
+    /**
+     * Builds an object that only contains an index block and a footer.
+     */
+    private static ByteBuf objectWithIndexBlock(int blockCount) {
+        ByteBuf buf = Unpooled.buffer();
+        for (int i = 0; i < blockCount; i++) {
+            new DataBlockIndex(233L, i, 1, 1, 0, 0).encode(buf);
+        }
+        int indexSize = buf.readableBytes();
+        return buf.writeBytes(new ObjectWriter.Footer(0, indexSize).buffer());
     }
 
     StreamRecordBatch newRecord(long streamId, long offset, int count, int payloadSize) {
