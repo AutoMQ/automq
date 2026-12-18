@@ -74,6 +74,8 @@ import static com.automq.stream.utils.LockUtils.runInLock;
 public class MetaStream implements Stream {
     public static final String LOG_META_KEY = "LOG";
     public static final String PRODUCER_SNAPSHOTS_META_KEY = "PRODUCER_SNAPSHOTS";
+    public static final String KAFKA_LINKING_COMPLETE_MARK_KEY = "KAFKA_LINKING_COMPLETE_MARK";
+    public static final byte KAFKA_LINKING_ROUTED_STATE_VERSION = 1;
     public static final String PARTITION_META_KEY = "PARTITION";
     public static final String LEADER_EPOCH_CHECKPOINT_KEY = "LEADER_EPOCH_CHECKPOINT";
     public static final Logger LOGGER = AsyncLogger.wrap(LoggerFactory.getLogger(MetaStream.class));
@@ -427,6 +429,12 @@ public class MetaStream implements Stream {
 
     public Optional<ByteBuffer> get(String key) {
         return Optional.ofNullable(metaCache.get(key)).map(o -> o.value.slice());
+    }
+
+    public boolean hasRoutedProducerState() {
+        return get(KAFKA_LINKING_COMPLETE_MARK_KEY)
+            .filter(value -> value.hasRemaining() && value.get(value.position()) == KAFKA_LINKING_ROUTED_STATE_VERSION)
+            .isPresent();
     }
 
     private Map<String, Object> getValidMetaMap() {

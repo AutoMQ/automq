@@ -704,6 +704,11 @@ public class ProducerStateManager {
 
     // visible for testing
     public static ByteBuffer writeSnapshot(File file, Map<Long, ProducerStateEntry> entries, boolean sync) throws IOException {
+        return writeSnapshot(file, entries, sync, false);
+    }
+
+    public static ByteBuffer writeSnapshot(File file, Map<Long, ProducerStateEntry> entries, boolean sync,
+                                           boolean lastBatchOnly) throws IOException {
         Struct struct = new Struct(PID_SNAPSHOT_MAP_SCHEMA);
         struct.set(VERSION_FIELD, PRODUCER_SNAPSHOT_VERSION);
         struct.set(CRC_FIELD, 0L); // we'll fill this after writing the entries
@@ -715,7 +720,7 @@ public class ProducerStateManager {
             // AutoMQ inject start
             // encode cached entries sequence range to the snapshot, so we can detect the duplicated message after partition reassignment
             // TODO: final solution, encoded full cached entries to the snapshot
-            int offsetDelta = entry.lastSeq() - entry.firstSeq();
+            int offsetDelta = lastBatchOnly ? entry.lastOffsetDelta() : entry.lastSeq() - entry.firstSeq();
             // AutoMQ inject end
             Struct producerEntryStruct = struct.instance(PRODUCER_ENTRIES_FIELD);
             producerEntryStruct.set(PRODUCER_ID_FIELD, producerId)
