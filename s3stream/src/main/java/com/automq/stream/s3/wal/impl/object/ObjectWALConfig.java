@@ -23,6 +23,7 @@ import com.automq.stream.s3.metrics.operations.S3RequestSource;
 import com.automq.stream.s3.wal.OpenMode;
 import com.automq.stream.s3.wal.ReservationService;
 import com.automq.stream.utils.IdURI;
+import com.automq.stream.utils.threads.EventLoop;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -46,6 +47,7 @@ public class ObjectWALConfig {
     private final boolean manualMode;
     private final boolean order;
     private final int version;
+    private final EventLoop readEventLoop;
 
     public static Builder builder() {
         return new Builder();
@@ -72,6 +74,7 @@ public class ObjectWALConfig {
         this.manualMode = false;
         this.order = true;
         this.version = 0;
+        this.readEventLoop = null;
     }
 
     private ObjectWALConfig(Builder builder) {
@@ -92,6 +95,12 @@ public class ObjectWALConfig {
         this.manualMode = builder.manualMode;
         this.order = builder.order;
         this.version = builder.version;
+        this.readEventLoop = builder.readEventLoop;
+    }
+
+    /** Returns the borrowed read loop, or null to use the shared loop selected by node ID. */
+    public EventLoop readEventLoop() {
+        return readEventLoop;
     }
 
     /** Returns the key layout version: 0 for legacy writes, or 1 for writes across 256 fixed shards. */
@@ -203,6 +212,7 @@ public class ObjectWALConfig {
         private boolean manualMode;
         private boolean order = true;
         private int version;
+        private EventLoop readEventLoop;
 
         private Builder() {
         }
@@ -340,6 +350,16 @@ public class ObjectWALConfig {
         /** Enables caller-controlled flushing; defaults to automatic size and timer batching. */
         public Builder withManualMode(boolean manualMode) {
             this.manualMode = manualMode;
+            return this;
+        }
+
+        /**
+         * Selects the loop for all reads and reader index state; null retains the shared default.
+         * The caller owns the loop and must keep it running until outstanding reads finish.
+         * WAL shutdown does not close this borrowed loop.
+         */
+        public Builder withReadEventLoop(EventLoop readEventLoop) {
+            this.readEventLoop = readEventLoop;
             return this;
         }
 

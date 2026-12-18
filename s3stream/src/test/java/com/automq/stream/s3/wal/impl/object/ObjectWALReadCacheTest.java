@@ -32,11 +32,14 @@ import com.automq.stream.s3.wal.common.RecordHeader;
 import com.automq.stream.s3.wal.impl.DefaultRecordOffset;
 import com.automq.stream.s3.wal.util.WALUtil;
 import com.automq.stream.utils.Time;
+import com.automq.stream.utils.threads.EventLoop;
 import com.google.common.base.Ticker;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -69,6 +72,158 @@ public class ObjectWALReadCacheTest {
     private static final int HEADER = WALObjectHeader.WAL_HEADER_SIZE_V1;
     private static final int RECORD_SIZE = RecordHeader.RECORD_HEADER_SIZE + StreamRecordBatchCodec.HEADER_SIZE + 4;
     private static final int TRIM_SIZE = RecordHeader.RECORD_HEADER_SIZE + StreamRecordBatchCodec.HEADER_SIZE;
+
+    /** Distinct produce and replay clients cannot join loads, even with the same object path and cache. */
+    @Test
+    public void testProduceClientDoesNotJoinReplayLoad() {
+        Storage replayStorage = new Storage();
+        Storage produceStorage = new Storage();
+        try (ObjectWALReadCache cache = cache()) {
+            CompletableFuture<ByteBuf> replay = cache.read(replayStorage.storage,
+                new ReadOptions().readPurpose(S3ReadPurpose.SNAPSHOT_REPLAY), "a", HEADER, HEADER + RECORD_SIZE);
+            CompletableFuture<ByteBuf> produce = cache.read(produceStorage.storage,
+                new ReadOptions().readPurpose(S3ReadPurpose.ROUTER_PRODUCE), "a", HEADER, HEADER + RECORD_SIZE);
+            assertEquals(1, replayStorage.calls.size());
+            assertEquals(1, produceStorage.calls.size());
+            assertEquals(S3ReadPurpose.ROUTER_PRODUCE, produceStorage.calls.get(0).options.readPurpose());
+            assertEquals(0, produceStorage.calls.get(0).start);
+            ByteBuf response = object(0, 1);
+            produceStorage.complete(0, response);
+            produce.join().release();
+            assertEquals(0, response.refCnt());
+            assertFalse(replay.isDone());
+            replayStorage.complete(0, object(0, 1));
+            replay.join().release();
+        }
+    }
+
+    /** Completed objects serve unconsumed ranges across produce and replay without another GET. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testCompletedObjectsSharedAcrossClients(boolean produceLoads) {
+        Storage loader = new Storage();
+        Storage reader = new Storage();
+        S3ReadPurpose loaderPurpose = produceLoads ? S3ReadPurpose.ROUTER_PRODUCE : S3ReadPurpose.SNAPSHOT_REPLAY;
+        S3ReadPurpose readerPurpose = produceLoads ? S3ReadPurpose.SNAPSHOT_REPLAY : S3ReadPurpose.ROUTER_PRODUCE;
+        try (ObjectWALReadCache cache = cache()) {
+            CompletableFuture<ByteBuf> loaded = cache.read(loader.storage, new ReadOptions().readPurpose(loaderPurpose),
+                "shared", HEADER, HEADER + RECORD_SIZE);
+            ByteBuf object = object(0, 3);
+            loader.complete(0, object);
+            ByteBuf first = loaded.join();
+            ByteBuf second = cache.read(reader.storage, new ReadOptions().readPurpose(readerPurpose),
+                "shared", HEADER + RECORD_SIZE, HEADER + 2L * RECORD_SIZE).join();
+            assertEquals(1, second.getInt(RECORD_SIZE - 4));
+            read(cache, reader, "shared", 0, 2).join().release();
+            assertEquals(1, loader.calls.size());
+            assertEquals(0, reader.calls.size());
+            cache.close();
+            assertEquals(0, first.getInt(RECORD_SIZE - 4));
+            first.release();
+            second.release();
+            assertEquals(0, object.refCnt());
+        }
+    }
+
+    /** A second client completing the same load cannot republish ranges already handed to another reader. */
+    @Test
+    public void testConcurrentClientLoadsPreserveConsumableRanges() {
+        Storage replayStorage = new Storage();
+        Storage produceStorage = new Storage();
+        try (ObjectWALReadCache cache = cache()) {
+            CompletableFuture<ByteBuf> replay = read(cache, replayStorage, "shared", 0, 0);
+            CompletableFuture<ByteBuf> produce = read(cache, produceStorage, "shared", 0, 1);
+            ByteBuf firstObject = object(0, 3);
+            replayStorage.complete(0, firstObject);
+            ByteBuf first = replay.join();
+            first.setInt(RECORD_SIZE - 4, 99);
+            ByteBuf duplicateObject = object(0, 3);
+            produceStorage.complete(0, duplicateObject);
+            ByteBuf second = produce.join();
+            assertEquals(0, duplicateObject.refCnt());
+            assertEquals(1, second.getInt(RECORD_SIZE - 4));
+
+            // The consumed range must fall back through the requesting client's independent read path.
+            CompletableFuture<ByteBuf> duplicate = read(cache, produceStorage, "shared", 0, 0);
+            assertEquals(2, produceStorage.calls.size());
+            assertEquals(HEADER, produceStorage.calls.get(1).start);
+            ByteBuf response = Unpooled.buffer(RECORD_SIZE).writeZero(RECORD_SIZE);
+            response.setInt(RECORD_SIZE - 4, 7);
+            produceStorage.complete(1, response);
+            ByteBuf duplicateRange = duplicate.join();
+            assertEquals(0, response.refCnt());
+            assertEquals(7, duplicateRange.getInt(RECORD_SIZE - 4));
+            assertEquals(99, first.getInt(RECORD_SIZE - 4));
+            duplicateRange.release();
+            read(cache, produceStorage, "shared", 0, 2).join().release();
+            assertEquals(1, replayStorage.calls.size());
+            assertEquals(2, produceStorage.calls.size());
+            first.release();
+            second.release();
+            assertEquals(0, firstObject.refCnt());
+        }
+    }
+
+    /** A supplied reader loop progresses while a continuation occupies the default loop for the same node. */
+    @Test
+    public void testConfiguredReaderLoopDoesNotWaitForReplay() throws Exception {
+        Storage replayStorage = new Storage();
+        Storage produceStorage = new Storage();
+        ObjectWALConfig replayConfig = ObjectWALConfig.builder().withClusterId("cluster").withNodeId(7)
+            .withEpoch(42).withType("rc").withVersion(1).withSource(S3RequestSource.ROUTER_WAL).build();
+        EventLoop produceLoop = new EventLoop("test-produce-wal-reader", true);
+        ObjectWALConfig produceConfig = ObjectWALConfig.builder().withClusterId("cluster").withNodeId(7)
+            .withEpoch(42).withType("rc").withVersion(1).withSource(S3RequestSource.ROUTER_WAL)
+            .withReadEventLoop(produceLoop).build();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        DefaultReader replayReader = new DefaultReader(replayStorage.storage, replayConfig, Time.SYSTEM);
+        DefaultReader produceReader = new DefaultReader(produceStorage.storage, produceConfig, Time.SYSTEM);
+        CompletableFuture<StreamRecordBatch> replay = S3ReadPurposeContext.withPurpose(S3ReadPurpose.SNAPSHOT_REPLAY,
+            () -> replayReader.get(DefaultRecordOffset.of(42, 0, RECORD_SIZE)));
+        CompletableFuture<Void> replayContinuation = replay.thenAccept(record -> {
+            record.release();
+            assertTrue(Thread.currentThread().getName().startsWith("OBJECT_WAL_READER_"));
+            entered.countDown();
+            try {
+                assertTrue(release.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new CompletionException(ex);
+            }
+        });
+        try {
+            Pending replayGet = replayStorage.next(0);
+            ByteBuf replayObject = object(0, 1);
+            replayGet.future.complete(replayObject.retainedSlice(HEADER, RECORD_SIZE));
+            replayObject.release();
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            // Scheduling comes from configuration, even when the metric purpose is not ROUTER_PRODUCE.
+            CompletableFuture<StreamRecordBatch> produce = S3ReadPurposeContext.withPurpose(S3ReadPurpose.OTHER,
+                () -> produceReader.get(DefaultRecordOffset.of(42, RECORD_SIZE, RECORD_SIZE)));
+            CompletableFuture<Void> produceContinuation = produce.thenAccept(record -> {
+                try {
+                    assertSame(produceLoop, Thread.currentThread());
+                    assertEquals(1, record.getPayload().getInt(0));
+                } finally {
+                    record.release();
+                }
+            });
+            Pending produceGet = produceStorage.next(0);
+            assertEquals(S3ReadPurpose.OTHER, produceGet.options.readPurpose());
+            ByteBuf produceObject = object(0, 2);
+            produceGet.future.complete(produceObject.retainedSlice(HEADER + RECORD_SIZE, RECORD_SIZE));
+            produceObject.release();
+            produceContinuation.get(5, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            try {
+                replayContinuation.get(5, TimeUnit.SECONDS);
+            } finally {
+                produceLoop.shutdownGracefully().get(5, TimeUnit.SECONDS);
+            }
+        }
+    }
 
     /** Rounded-up heap units match the existing router cache and never allow zero concurrent loads. */
     @Test
@@ -283,20 +438,27 @@ public class ObjectWALReadCacheTest {
         }
     }
 
-    /** Storage identity separates equal keys in different buckets or endpoints. */
+    /** Bucket IDs keep completed objects with equal paths separate across backing buckets. */
     @Test
-    public void testStorageNamespaces() {
-        Storage a = new Storage();
-        Storage b = new Storage();
+    public void testBucketNamespaces() {
+        Storage a = new Storage((short) 0);
+        Storage b = new Storage((short) 1);
         try (ObjectWALReadCache cache = cache()) {
             CompletableFuture<ByteBuf> first = read(cache, a, "same", 0, 0);
-            CompletableFuture<ByteBuf> second = read(cache, b, "same", 0, 0);
+            ByteBuf firstObject = object(0, 2);
+            a.complete(0, firstObject);
+            first.join().release();
+            CompletableFuture<ByteBuf> second = read(cache, b, "same", 0, 1);
+            assertEquals(1, b.calls.size());
+            ByteBuf secondObject = object(0, 2);
+            b.complete(0, secondObject);
+            second.join().release();
+            read(cache, a, "same", 0, 1).join().release();
+            read(cache, b, "same", 0, 0).join().release();
             assertEquals(1, a.calls.size());
             assertEquals(1, b.calls.size());
-            a.complete(0, object(0, 1));
-            b.complete(0, object(0, 1));
-            first.join().release();
-            second.join().release();
+            assertEquals(0, firstObject.refCnt());
+            assertEquals(0, secondObject.refCnt());
         }
     }
 
@@ -625,6 +787,11 @@ public class ObjectWALReadCacheTest {
         final List<Pending> calls = new ArrayList<>();
 
         Storage() {
+            this((short) 0);
+        }
+
+        Storage(short bucketId) {
+            when(storage.bucketId()).thenReturn(bucketId);
             when(storage.rangeRead(any(), anyString(), anyLong(), anyLong())).thenAnswer(invocation -> {
                 Pending pending = new Pending(invocation.getArgument(0), invocation.getArgument(1),
                     invocation.getArgument(2), invocation.getArgument(3));

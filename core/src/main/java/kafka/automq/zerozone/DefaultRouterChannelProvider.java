@@ -29,6 +29,7 @@ import com.automq.stream.s3.network.GlobalNetworkBandwidthLimiters;
 import com.automq.stream.s3.operator.BucketURI;
 import com.automq.stream.s3.operator.ObjectStorage;
 import com.automq.stream.s3.operator.ObjectStorageFactory;
+import com.automq.stream.s3.operator.ReadExecutionContext;
 import com.automq.stream.s3.wal.OpenMode;
 import com.automq.stream.s3.wal.impl.object.ObjectWALConfig;
 import com.automq.stream.s3.wal.impl.object.ObjectWALReadCache;
@@ -36,6 +37,7 @@ import com.automq.stream.s3.wal.impl.object.ObjectWALService;
 import com.automq.stream.utils.FutureUtil;
 import com.automq.stream.utils.Systems;
 import com.automq.stream.utils.Time;
+import com.automq.stream.utils.threads.EventLoop;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,12 +53,23 @@ import io.netty.buffer.Unpooled;
 public class DefaultRouterChannelProvider implements RouterChannelProvider {
     private static final Logger LOGGER = LoggerFactory.getLogger(DefaultRouterChannelProvider.class);
     public static final String WAL_TYPE = "rc";
+    // Process-owned loops remain available to other providers and late read completions.
+    private static final EventLoop[] PRODUCE_READ_EVENT_LOOPS = new EventLoop[4];
+
+    static {
+        for (int i = 0; i < PRODUCE_READ_EVENT_LOOPS.length; i++) {
+            PRODUCE_READ_EVENT_LOOPS[i] = new EventLoop("ROUTER_PRODUCE_WAL_READER_" + i, true);
+        }
+    }
+
     private final int nodeId;
     private final long nodeEpoch;
     private final List<BucketURI> buckets;
     private volatile RouterChannel routerChannel;
     private final Map<Short, ObjectStorage> objectStorages = new ConcurrentHashMap<>();
     private final Map<Integer, RouterChannel> routerChannels = new ConcurrentHashMap<>();
+    private final Map<Short, ObjectStorage> produceObjectStorages = new ConcurrentHashMap<>();
+    private final Map<Integer, RouterChannel> produceRouterChannels = new ConcurrentHashMap<>();
     private final String clusterId;
     private final ObjectWALReadCache readCache;
 
@@ -64,7 +77,8 @@ public class DefaultRouterChannelProvider implements RouterChannelProvider {
     private volatile RouterChannelEpoch epoch = new RouterChannelEpoch(-3L, -2L, 0, 0);
 
     /**
-     * Creates a provider whose local writer and remote readers share per-bucket storage clients.
+     * Creates a provider whose writer and replay readers share per-bucket storage clients.
+     * Produce readers use separate read-only WALs and storage clients, shared per bucket.
      * The startup-only readerCacheEnabled flag controls whole-object caching for all readers.
      * Bucket IDs must remain stable while offsets referencing them are retained.
      */
@@ -83,7 +97,7 @@ public class DefaultRouterChannelProvider implements RouterChannelProvider {
         }
         synchronized (this) {
             if (routerChannel == null) {
-                RouterChannel routerChannel = newChannel(nodeId, false);
+                RouterChannel routerChannel = newChannel(nodeId, false, false);
                 routerChannel.nextEpoch(epoch.getCurrent());
                 routerChannel.trim(epoch.getCommitted());
                 this.routerChannel = routerChannel;
@@ -93,14 +107,17 @@ public class DefaultRouterChannelProvider implements RouterChannelProvider {
     }
 
     @Override
-    public RouterChannel readOnlyChannel(int node) {
+    public RouterChannel readOnlyChannel(int node, boolean producePath) {
+        if (producePath) {
+            return produceRouterChannels.computeIfAbsent(node, id -> newChannel(id, true, true));
+        }
         if (nodeId == node) {
             return channel();
         }
-        return routerChannels.computeIfAbsent(node, id -> newChannel(id, true));
+        return routerChannels.computeIfAbsent(node, id -> newChannel(id, true, false));
     }
 
-    private RouterChannel newChannel(int ownerNodeId, boolean readOnly) {
+    private RouterChannel newChannel(int ownerNodeId, boolean readOnly, boolean producePath) {
         return new MultiBucketsRouterChannel(ownerNodeId, buckets, readOnly, (bucket, bucketReadOnly) -> {
             ObjectWALConfig.Builder builder = ObjectWALConfig.builder()
                 .withURI(bucket.toIdURI())
@@ -115,8 +132,11 @@ public class DefaultRouterChannelProvider implements RouterChannelProvider {
             if (!bucketReadOnly) {
                 builder.withEpoch(nodeEpoch);
             }
+            if (producePath) {
+                builder.withReadEventLoop(PRODUCE_READ_EVENT_LOOPS[Math.floorMod(ownerNodeId, PRODUCE_READ_EVENT_LOOPS.length)]);
+            }
             ObjectWALConfig config = builder.build();
-            ObjectStorage storage = objectStorage(bucket);
+            ObjectStorage storage = producePath ? produceObjectStorage(bucket) : objectStorage(bucket);
             ObjectWALService wal = new ObjectWALService(Time.SYSTEM, storage, config, false, readCache);
             try {
                 wal.start();
@@ -147,7 +167,9 @@ public class DefaultRouterChannelProvider implements RouterChannelProvider {
             FutureUtil.suppress(() -> routerChannel.close().get(), LOGGER);
         }
         routerChannels.forEach((nodeId, channel) -> FutureUtil.suppress(() -> channel.close().get(), LOGGER));
+        produceRouterChannels.forEach((nodeId, channel) -> FutureUtil.suppress(() -> channel.close().get(), LOGGER));
         objectStorages.values().forEach(storage -> FutureUtil.suppress(storage::close, LOGGER));
+        produceObjectStorages.values().forEach(storage -> FutureUtil.suppress(storage::close, LOGGER));
     }
 
     @Override
@@ -184,6 +206,16 @@ public class DefaultRouterChannelProvider implements RouterChannelProvider {
     synchronized ObjectStorage objectStorage(BucketURI bucket) {
         return objectStorages.computeIfAbsent(bucket.bucketId(), id -> ObjectStorageFactory.instance().builder(bucket)
             .readWriteIsolate(true)
+            .inboundLimiter(GlobalNetworkBandwidthLimiters.instance().inbound())
+            .outboundLimiter(GlobalNetworkBandwidthLimiters.instance().outbound())
+            .build());
+    }
+
+    synchronized ObjectStorage produceObjectStorage(BucketURI bucket) {
+        return produceObjectStorages.computeIfAbsent(bucket.bucketId(), id -> ObjectStorageFactory.instance().builder(bucket)
+            .threadPrefix("router-produce")
+            .readWriteIsolate(true)
+            .readExecutionContext(ReadExecutionContext.ROUTER_PRODUCE)
             .inboundLimiter(GlobalNetworkBandwidthLimiters.instance().inbound())
             .outboundLimiter(GlobalNetworkBandwidthLimiters.instance().outbound())
             .build());
