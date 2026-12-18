@@ -2211,7 +2211,7 @@ public final class QuorumController implements Controller {
             featureControl::autoMQVersion, time);
         this.streamControlManager = new StreamControlManager(this, snapshotRegistry, logContext,
                 this.s3ObjectControlManager, clusterControl, featureControl, replicationControl,
-                streamClient.objectStorage(), time);
+                streamClient.objectStorage(), time, this.maxRecordsPerBatch);
         this.s3ObjectControlManager.setStreamArchiveSizeSupplier(this.streamControlManager::streamArchiveSize);
         this.topicDeletionManager = new TopicDeletionManager(snapshotRegistry, this, streamControlManager, kvControlManager);
         this.nodeControlManager = new NodeControlManager(snapshotRegistry, new DefaultNodeRuntimeInfoManager(clusterControl, streamControlManager));
@@ -2662,6 +2662,7 @@ public final class QuorumController implements Controller {
     public void close() throws InterruptedException {
         // AutoMQ inject start
         gentleControlledShutdownControl.close();
+        streamControlManager.close();
         // AutoMQ inject end
         queue.close();
         controllerMetrics.close();

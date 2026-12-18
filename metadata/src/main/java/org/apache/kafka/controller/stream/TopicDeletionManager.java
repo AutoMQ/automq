@@ -101,12 +101,16 @@ public class TopicDeletionManager {
         String topicId = waitingCleanupTopics.entrySet(lastStableOffset).iterator().next().getKey().toString();
         TimelineHashMap<Long, StreamRuntimeMetadata> streams = streamControlManager.streamsMetadata();
         List<Long> streamsToDelete = new LinkedList<>();
+        boolean hasMarkedStreams = false;
         // check all streams are closed
         for (Map.Entry<Long, StreamRuntimeMetadata> entry : streams.entrySet(lastStableOffset)) {
             Long streamId = entry.getKey();
             StreamRuntimeMetadata metadata = entry.getValue();
-            if (topicId.equals(metadata.tags().get(StreamTags.Topic.KEY))) {
-                if (metadata.currentState() == StreamState.CLOSED) {
+            Map<String, String> tags = metadata.tags(lastStableOffset);
+            if (topicId.equals(tags.get(StreamTags.Topic.KEY))) {
+                if (StreamTags.DeleteMark.isMarked(tags)) {
+                    hasMarkedStreams = true;
+                } else if (metadata.currentState(lastStableOffset) == StreamState.CLOSED) {
                     streamsToDelete.add(streamId);
                 } else {
                     return ControllerResult.of(Collections.emptyList(), null);
@@ -114,6 +118,9 @@ public class TopicDeletionManager {
             }
         }
         if (streamsToDelete.isEmpty()) {
+            if (hasMarkedStreams) {
+                return ControllerResult.of(Collections.emptyList(), null);
+            }
             List<ApiMessageAndVersion> records = new ArrayList<>();
             List<String> metaStreamKvList = new ArrayList<>();
             String metaStreamKvPrefix = ObjectUtils.genMetaStreamKvPrefix(topicId);

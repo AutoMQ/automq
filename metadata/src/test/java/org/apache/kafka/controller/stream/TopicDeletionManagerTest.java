@@ -162,6 +162,64 @@ public class TopicDeletionManagerTest {
         assertEquals(0, topicDeletionManager.waitingCleanupTopics.size());
     }
 
+    /** Marked streams must not be redispatched, while the topic KV remains until they are removed. */
+    @Test
+    @Tag("S3Unit")
+    public void testCleanupSkipsMarkedStreamAndRetainsTopicKv() {
+        when(quorumController.deleteStreams(any(), any()))
+            .thenReturn(CompletableFuture.completedFuture(new DeleteStreamsResponseData()));
+        List<String> metadataKvList = List.of(
+            ObjectUtils.genMetaStreamKvPrefix(topicId.toString()) + 1,
+            ObjectUtils.genMetaStreamKvPrefix(topicId.toString()) + 2
+        );
+        metadataKvList.forEach(str -> kvs.put(str, ByteBuffer.wrap(new byte[0])));
+        when(kvControlManager.namespaceKVs(null)).thenReturn(kvs);
+
+        topicDeletionManager.waitingCleanupTopics.put(topicId, TopicDeletion.Status.PENDING);
+        streams.put(2L, new StreamRuntimeMetadata(2, 0, 0, 0, StreamState.CLOSED,
+            Map.of(StreamTags.Topic.KEY, topicId.toString()), registry));
+        streams.put(3L, new StreamRuntimeMetadata(3, 0, 0, 0, StreamState.CLOSED,
+            Map.of(StreamTags.Topic.KEY, topicId.toString(), StreamTags.DeleteMark.KEY, StreamTags.DeleteMark.VALUE), registry));
+
+        registry.getOrCreateSnapshot(1L);
+        when(quorumController.lastStableOffset()).thenReturn(1L);
+
+        replay(topicDeletionManager.cleanupDeletedTopics0(), topicDeletionManager);
+        ArgumentCaptor<DeleteStreamsRequestData> ac = ArgumentCaptor.forClass(DeleteStreamsRequestData.class);
+        verify(quorumController, times(1)).deleteStreams(any(), ac.capture());
+        assertEquals(List.of(2L), ac.getAllValues().stream()
+            .map(r -> r.deleteStreamRequests().get(0).streamId()).collect(Collectors.toList()));
+        assertEquals(1, topicDeletionManager.waitingCleanupTopics.size());
+
+        streams.remove(2L);
+        registry.getOrCreateSnapshot(2L);
+        when(quorumController.lastStableOffset()).thenReturn(2L);
+
+        ControllerResult<Void> waiting = topicDeletionManager.cleanupDeletedTopics0();
+        assertEquals(0, waiting.records().size());
+        verify(quorumController, times(1)).deleteStreams(any(), any());
+        assertEquals(1, topicDeletionManager.waitingCleanupTopics.size());
+
+        streams.remove(3L);
+        // Before the stable offset advances past the removal, the topic KV must stay intact.
+        ControllerResult<Void> beforeStable = topicDeletionManager.cleanupDeletedTopics0();
+        assertEquals(0, beforeStable.records().size());
+        verify(quorumController, times(1)).deleteStreams(any(), any());
+        assertEquals(1, topicDeletionManager.waitingCleanupTopics.size());
+
+        registry.getOrCreateSnapshot(3L);
+        when(quorumController.lastStableOffset()).thenReturn(3L);
+
+        ControllerResult<Void> done = topicDeletionManager.cleanupDeletedTopics0();
+        assertEquals(2, done.records().size());
+        assertEquals(metadataKvList.stream().sorted().collect(Collectors.toList()),
+            ((RemoveKVRecord) done.records().get(0).message()).keys().stream().sorted().collect(Collectors.toList()));
+        assertEquals(List.of(TopicDeletion.TOPIC_DELETION_PREFIX + topicId),
+            ((RemoveKVRecord) done.records().get(1).message()).keys());
+        replay(done, topicDeletionManager);
+        assertEquals(0, topicDeletionManager.waitingCleanupTopics.size());
+    }
+
     private void replay(ControllerResult<Void> rst, TopicDeletionManager manager) {
         for (ApiMessageAndVersion record : rst.records()) {
             switch (MetadataRecordType.fromId(record.message().apiKey())) {
