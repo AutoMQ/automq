@@ -130,7 +130,7 @@ public interface ObjectReader extends AsyncMeasurable {
             }
             if (basicObjectInfoCf == null) {
                 this.basicObjectInfoCf = new CompletableFuture<>();
-                asyncGetBasicObjectInfo();
+                asyncGetBasicObjectInfo(this.basicObjectInfoCf);
             }
             return basicObjectInfoCf;
         }
@@ -158,29 +158,36 @@ public interface ObjectReader extends AsyncMeasurable {
             });
         }
 
-        void asyncGetBasicObjectInfo() {
+        /**
+         * Load the basic object info and complete the given future with the result.
+         * <p>
+         * The future is passed explicitly because the reader may be closed before the load finishes. After that,
+         * {@link #basicObjectInfo()} returns a new failed future, while {@link #close0()} and the callers still wait on
+         * the original one to release or use the loaded index block.
+         */
+        private void asyncGetBasicObjectInfo(CompletableFuture<BasicObjectInfo> basicObjectInfoCf) {
             int guessIndexBlockSize = 8192 + (int) (metadata.objectSize() / (1024 * 1024 /* 1MB */) * 36 /* index unit size*/);
-            asyncGetBasicObjectInfo0(Math.max(0, metadata.objectSize() - guessIndexBlockSize), true);
+            asyncGetBasicObjectInfo0(Math.max(0, metadata.objectSize() - guessIndexBlockSize), true, basicObjectInfoCf);
         }
 
-        private void asyncGetBasicObjectInfo0(long startPosition, boolean firstAttempt) {
+        private void asyncGetBasicObjectInfo0(long startPosition, boolean firstAttempt,
+            CompletableFuture<BasicObjectInfo> basicObjectInfoCf) {
             CompletableFuture<ByteBuf> cf = objectStorage.rangeRead(new ObjectStorage.ReadOptions().bucket(metadata.bucket()),
                 metadata.key(), startPosition, metadata.objectSize());
             cf.thenAccept(buf -> {
                 try {
-                    BasicObjectInfo basicObjectInfo = BasicObjectInfo.parse(buf, metadata);
-                    basicObjectInfo().complete(basicObjectInfo);
+                    basicObjectInfoCf.complete(BasicObjectInfo.parse(buf, metadata));
                 } catch (ObjectParseException ex) {
                     if (!firstAttempt) {
-                        basicObjectInfo().completeExceptionally(ex);
+                        basicObjectInfoCf.completeExceptionally(ex);
                         return;
                     }
                     // retry with corrected position.
-                    asyncGetBasicObjectInfo0(ex.indexBlockPosition, false);
+                    asyncGetBasicObjectInfo0(ex.indexBlockPosition, false, basicObjectInfoCf);
                 }
             }).exceptionally(ex -> {
                 LOGGER.error("get {} object info failed", metadata, ex);
-                basicObjectInfo().completeExceptionally(ex);
+                basicObjectInfoCf.completeExceptionally(ex);
                 return null;
             });
         }
@@ -249,9 +256,25 @@ public interface ObjectReader extends AsyncMeasurable {
             this.indexBlock = indexBlock;
         }
 
+        /**
+         * Parse the index block from the tail of an object.
+         * <p>
+         * This method takes ownership of {@code objectTailBuf} and releases it whether the parse succeeds or fails. The
+         * returned info holds its own copy of the index block.
+         *
+         * @throws ObjectParseException if the footer is invalid or the index block starts before the given tail
+         */
         public static BasicObjectInfo parse(ByteBuf objectTailBuf,
             S3ObjectMetadata s3ObjectMetadata) throws ObjectParseException {
-            objectTailBuf = objectTailBuf.slice();
+            try {
+                return parse0(objectTailBuf.slice(), s3ObjectMetadata);
+            } finally {
+                objectTailBuf.release();
+            }
+        }
+
+        private static BasicObjectInfo parse0(ByteBuf objectTailBuf,
+            S3ObjectMetadata s3ObjectMetadata) throws ObjectParseException {
             long footerMagic = objectTailBuf.getLong(objectTailBuf.readableBytes() - 8);
             if (footerMagic != ObjectWriter.Footer.MAGIC) {
                 throw new ObjectParseException("Invalid footer magic: " + footerMagic);
@@ -260,7 +283,6 @@ public interface ObjectReader extends AsyncMeasurable {
             long indexBlockPosition = objectTailBuf.getLong(objectTailBuf.readableBytes() - FOOTER_SIZE);
             int indexBlockSize = objectTailBuf.getInt(objectTailBuf.readableBytes() - 40);
             if (indexBlockPosition + objectTailBuf.readableBytes() < s3ObjectMetadata.objectSize()) {
-                objectTailBuf.release();
                 throw new ObjectParseException(indexBlockPosition);
             } else {
                 int indexRelativePosition = objectTailBuf.readableBytes() - (int) (s3ObjectMetadata.objectSize() - indexBlockPosition);
@@ -269,9 +291,7 @@ public interface ObjectReader extends AsyncMeasurable {
                 ByteBuf indexBlockBuf = objectTailBuf.slice(objectTailBuf.readerIndex() + indexRelativePosition, indexBlockSize);
                 ByteBuf copy = ByteBufAlloc.byteBuffer(indexBlockBuf.readableBytes(), READ_INDEX_BLOCK);
                 indexBlockBuf.readBytes(copy, indexBlockBuf.readableBytes());
-                objectTailBuf.release();
-                indexBlockBuf = copy;
-                return new BasicObjectInfo(indexBlockPosition, new IndexBlock(s3ObjectMetadata, indexBlockBuf));
+                return new BasicObjectInfo(indexBlockPosition, new IndexBlock(s3ObjectMetadata, copy));
             }
         }
 

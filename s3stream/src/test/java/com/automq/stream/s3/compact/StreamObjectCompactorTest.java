@@ -19,6 +19,7 @@
 
 package com.automq.stream.s3.compact;
 
+import com.automq.stream.s3.ByteBufAlloc;
 import com.automq.stream.s3.CompositeObject;
 import com.automq.stream.s3.CompositeObjectReader;
 import com.automq.stream.s3.DataBlockIndex;
@@ -27,6 +28,7 @@ import com.automq.stream.s3.ObjectReader;
 import com.automq.stream.s3.ObjectWriter;
 import com.automq.stream.s3.S3Stream;
 import com.automq.stream.s3.TestUtils;
+import com.automq.stream.s3.exceptions.ObjectNotExistException;
 import com.automq.stream.s3.metadata.ObjectUtils;
 import com.automq.stream.s3.metadata.S3ObjectMetadata;
 import com.automq.stream.s3.metadata.S3ObjectType;
@@ -36,6 +38,8 @@ import com.automq.stream.s3.objects.CompactStreamObjectRequest;
 import com.automq.stream.s3.objects.ObjectAttributes;
 import com.automq.stream.s3.objects.ObjectManager;
 import com.automq.stream.s3.operator.MemoryObjectStorage;
+import com.automq.stream.s3.operator.ObjectStorage;
+import com.automq.stream.s3.operator.Writer;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -45,6 +49,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
@@ -57,6 +62,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiPredicate;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
+
+import io.netty.buffer.ByteBuf;
 
 import static com.automq.stream.s3.compact.CompactOperations.DELETE;
 import static com.automq.stream.s3.compact.CompactOperations.KEEP_DATA;
@@ -76,6 +83,7 @@ import static com.automq.stream.s3.objects.ObjectAttributes.Type.Composite;
 import static com.automq.stream.s3.objects.ObjectAttributes.Type.Normal;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -780,6 +788,39 @@ class StreamObjectCompactorTest {
         clean = ac.getAllValues().get(1);
         assertEquals(ObjectUtils.NOOP_OBJECT_ID, clean.getObjectId());
         assertEquals(LongStream.range(EXPIRED_OBJECTS_CLEAN_UP_STEP, 1450).boxed().collect(Collectors.toList()), clean.getSourceObjectIds());
+    }
+
+    /**
+     * Given a composite compaction that warms up every reader of the group, when one object fails to load while another
+     * one is still loading, then the index block that arrives after the compaction gave up is released.
+     */
+    @Test
+    public void testCompactByCompositeObjectReleasesIndexLoadedAfterFailure() throws Exception {
+        List<S3ObjectMetadata> group = prepareData().subList(0, 2);
+        S3ObjectMetadata slowObject = group.get(1);
+        CompletableFuture<ByteBuf> slowReadCf = new CompletableFuture<>();
+        ObjectStorage storage = Mockito.mock(ObjectStorage.class);
+        when(storage.writer(any(), any())).thenReturn(Mockito.mock(Writer.class));
+        when(storage.rangeRead(any(), eq(group.get(0).key()), anyLong(), anyLong()))
+            .thenReturn(CompletableFuture.failedFuture(new ObjectNotExistException("mock")));
+        when(storage.rangeRead(any(), eq(slowObject.key()), anyLong(), anyLong())).thenReturn(slowReadCf);
+        ByteBuf slowObjectTail = objectStorage.rangeRead(new ObjectStorage.ReadOptions().bucket(DATA_BUCKET_ID),
+            slowObject.key(), 0, slowObject.objectSize()).get();
+
+        List<ByteBuf> indexBlocks = new ArrayList<>();
+        try (MockedStatic<ByteBufAlloc> alloc = Mockito.mockStatic(ByteBufAlloc.class, Mockito.CALLS_REAL_METHODS)) {
+            alloc.when(() -> ByteBufAlloc.byteBuffer(anyInt(), eq(ByteBufAlloc.READ_INDEX_BLOCK))).thenAnswer(invocation -> {
+                ByteBuf buf = (ByteBuf) invocation.callRealMethod();
+                indexBlocks.add(buf);
+                return buf;
+            });
+            assertThrows(ExecutionException.class,
+                () -> new CompactByCompositeObject(streamId, 0L, 0L, group, 5, storage).compact());
+            slowReadCf.complete(slowObjectTail);
+        }
+
+        assertEquals(1, indexBlocks.size());
+        assertEquals(0, indexBlocks.get(0).refCnt());
     }
 
     @Test
