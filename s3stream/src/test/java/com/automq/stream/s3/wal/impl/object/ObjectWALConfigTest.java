@@ -28,6 +28,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -80,5 +81,6 @@ public class ObjectWALConfigTest {
     private static void assertDefaults(ObjectWALConfig config) {
         assertEquals(0, config.version());
         assertTrue(config.order());
+        assertNull(config.readEventLoop());
     }
 }

@@ -486,7 +486,7 @@ public class RouterInV2Test {
                 return null;
             }).when(apis).handleProduceAppendJavaCompatible(any());
             RouterChannelProvider provider = mock(RouterChannelProvider.class);
-            when(provider.readOnlyChannel(1)).thenReturn(channel);
+            when(provider.readOnlyChannel(1, true)).thenReturn(channel);
             router = new RouterInV2(provider, apis, "rack", new MockTime(), manager);
         }
 
