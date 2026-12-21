@@ -40,14 +40,17 @@ import io.netty.buffer.ByteBuf;
 /**
  * Shares consumable RouterWAL objects across readers. Each cached byte range is handed out at most
  * once because callers may mutate it. The provider owns this cache; returned slices own references
- * independent of eviction. Cache hits synchronize only on their object and loading hits await a
- * shared completion signal. The instance monitor coordinates miss registration, admission, and close.
+ * independent of eviction. Completed objects are shared by bucket ID and path; bucket IDs must
+ * identify the same backing bucket throughout the cache's lifetime. In-flight loads coalesce only
+ * within a storage client, so a reader never waits for another workload's GET or callback executor.
+ * Cache hits synchronize only on their object. The instance monitor coordinates miss registration,
+ * admission, and close.
  */
 public class ObjectWALReadCache implements AutoCloseable {
     private static final long HEAP_UNIT = 6L << 30;
     private static final long CACHE_UNIT = 100L << 20;
     private final Cache<Key, CachedObject> cache;
-    private final Map<Key, Load> loading = new ConcurrentHashMap<>();
+    private final Map<LoadKey, Load> loading = new ConcurrentHashMap<>();
     private final int maxInflight;
     private volatile boolean closed;
 
@@ -70,36 +73,39 @@ public class ObjectWALReadCache implements AutoCloseable {
 
     /**
      * Reads a finite record range, returning an owned slice on its first cached access. Concurrent
-     * misses share a full-object GET. Saturated loads and consumed ranges use isolated range
-     * responses so a merged overlapping GET cannot share mutable bytes. Returned futures are
+     * misses on the same client share a full-object GET; completed objects are reusable across clients.
+     * Saturated loads and consumed ranges use isolated responses through the requesting client,
+     * so a merged overlapping GET cannot share mutable bytes. Returned futures are
      * internal completion signals; callers must not complete or cancel them.
      */
     public CompletableFuture<ByteBuf> read(ObjectStorage storage, ReadOptions options, String path, long start, long end) {
-        return read(new Key(storage, path), options, start, end, false);
+        return read(storage, new Key(storage.bucketId(), path), options, start, end, false);
     }
 
-    private CompletableFuture<ByteBuf> read(Key key, ReadOptions options, long start, long end, boolean retryReadLoad) {
+    private CompletableFuture<ByteBuf> read(ObjectStorage storage, Key key, ReadOptions options,
+        long start, long end, boolean retryReadLoad) {
         if (closed) {
-            return rangeRead(key.storage, options, key.path, start, end);
+            return rangeRead(storage, options, key.path, start, end);
         }
         CachedObject object = cache.getIfPresent(key);
         if (object != null) {
-            return readCached(key, object, options, start, end);
+            return readCached(storage, key, object, options, start, end);
         }
         if (retryReadLoad) {
-            return rangeRead(key.storage, options, key.path, start, end);
+            return rangeRead(storage, options, key.path, start, end);
         }
-        Load load = loading.get(key);
+        LoadKey loadKey = new LoadKey(storage, key);
+        Load load = loading.get(loadKey);
         boolean startLoad = false;
         if (load == null) {
             synchronized (this) {
                 if (!closed) {
                     object = cache.getIfPresent(key);
                     if (object == null) {
-                        load = loading.get(key);
+                        load = loading.get(loadKey);
                         if (load == null && loading.size() < maxInflight) {
-                            load = new Load(key, options);
-                            loading.put(key, load);
+                            load = new Load(loadKey, options);
+                            loading.put(loadKey, load);
                             startLoad = true;
                         }
                     }
@@ -107,10 +113,10 @@ public class ObjectWALReadCache implements AutoCloseable {
             }
         }
         if (object != null) {
-            return readCached(key, object, options, start, end);
+            return readCached(storage, key, object, options, start, end);
         }
         if (load == null) {
-            return rangeRead(key.storage, options, key.path, start, end);
+            return rangeRead(storage, options, key.path, start, end);
         }
         CompletableFuture<ByteBuf> result = retryAfterLoad(load, options, start, end);
         if (startLoad) {
@@ -121,10 +127,11 @@ public class ObjectWALReadCache implements AutoCloseable {
 
     private CompletableFuture<ByteBuf> retryAfterLoad(Load load, ReadOptions options, long start, long end) {
         return load.future.handle((nil, error) -> null)
-            .thenCompose(nil -> read(load.key, options, start, end, true));
+            .thenCompose(nil -> read(load.key.storage, load.key.objectKey, options, start, end, true));
     }
 
-    private CompletableFuture<ByteBuf> readCached(Key key, CachedObject object, ReadOptions options, long start, long end) {
+    private CompletableFuture<ByteBuf> readCached(ObjectStorage storage, Key key, CachedObject object,
+        ReadOptions options, long start, long end) {
         try {
             ByteBuf slice = object.take(start, end);
             if (object.consumed) {
@@ -136,7 +143,7 @@ public class ObjectWALReadCache implements AutoCloseable {
         } catch (Throwable ex) {
             return CompletableFuture.failedFuture(ex);
         }
-        return rangeRead(key.storage, options, key.path, start, end);
+        return rangeRead(storage, options, key.path, start, end);
     }
 
     private static CompletableFuture<ByteBuf> rangeRead(ObjectStorage storage, ReadOptions options,
@@ -178,11 +185,11 @@ public class ObjectWALReadCache implements AutoCloseable {
     }
 
     private static class Key {
-        final ObjectStorage storage;
+        final short bucketId;
         final String path;
 
-        Key(ObjectStorage storage, String path) {
-            this.storage = storage;
+        Key(short bucketId, String path) {
+            this.bucketId = bucketId;
             this.path = path;
         }
 
@@ -192,28 +199,52 @@ public class ObjectWALReadCache implements AutoCloseable {
                 return false;
             }
             Key key = (Key) other;
-            return storage == key.storage && path.equals(key.path);
+            return bucketId == key.bucketId && path.equals(key.path);
         }
 
         @Override
         public int hashCode() {
-            return 31 * System.identityHashCode(storage) + path.hashCode();
+            return 31 * Short.hashCode(bucketId) + path.hashCode();
+        }
+    }
+
+    private static class LoadKey {
+        final ObjectStorage storage;
+        final Key objectKey;
+
+        LoadKey(ObjectStorage storage, Key objectKey) {
+            this.storage = storage;
+            this.objectKey = objectKey;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof LoadKey)) {
+                return false;
+            }
+            LoadKey key = (LoadKey) other;
+            return storage == key.storage && objectKey.equals(key.objectKey);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * System.identityHashCode(storage) + objectKey.hashCode();
         }
     }
 
     private class Load {
-        private final Key key;
+        private final LoadKey key;
         private final ReadOptions options;
         private final CompletableFuture<Void> future = new CompletableFuture<>();
 
-        Load(Key key, ReadOptions options) {
+        Load(LoadKey key, ReadOptions options) {
             this.key = key;
             this.options = options;
         }
 
         void start() {
             try {
-                key.storage.rangeRead(options, key.path, 0, ObjectStorage.RANGE_READ_TO_END)
+                key.storage.rangeRead(options, key.objectKey.path, 0, ObjectStorage.RANGE_READ_TO_END)
                     .whenComplete(this::finish);
             } catch (Throwable ex) {
                 finish(null, ex);
@@ -232,10 +263,9 @@ public class ObjectWALReadCache implements AutoCloseable {
             }
             synchronized (ObjectWALReadCache.this) {
                 if (object != null) {
-                    if (closed || object.consumed) {
+                    // Preserve the existing object's consumable ranges when another client finishes a load.
+                    if (closed || object.consumed || cache.asMap().putIfAbsent(key.objectKey, object) != null) {
                         object.release();
-                    } else {
-                        cache.put(key, object);
                     }
                 }
                 loading.remove(key, this);

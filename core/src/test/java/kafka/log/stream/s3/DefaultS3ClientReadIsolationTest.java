@@ -50,4 +50,17 @@ class DefaultS3ClientReadIsolationTest {
             verify(builders.constructed().get(0)).readExecutionContext(ReadExecutionContext.BLOCK_CACHE);
         }
     }
+
+    /** Compaction and other background readers explicitly select their dedicated read workers. */
+    @Test
+    void backgroundStorageUsesBackgroundContext() {
+        try (MockedConstruction<ObjectStorageFactory.Builder> builders = mockConstruction(ObjectStorageFactory.Builder.class,
+            withSettings().defaultAnswer(RETURNS_SELF),
+            (builder, context) -> when(builder.build()).thenReturn(mock(ObjectStorage.class)))) {
+            DefaultS3Client client = new DefaultS3Client(null, new Config());
+            client.newBackgroundObjectStorage();
+            assertEquals(1, builders.constructed().size());
+            verify(builders.constructed().get(0)).readExecutionContext(ReadExecutionContext.BACKGROUND);
+        }
+    }
 }
