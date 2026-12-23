@@ -40,6 +40,15 @@
       "type": "bool",
       "versions": "0+",
       "about": "Whether the group is promoted"
+    },
+    {
+      "name": "Force",
+      "type": "bool",
+      "versions": "0+",
+      "taggedVersions": "0+",
+      "tag": 0,
+      "default": "false",
+      "about": "Whether to force promotion. Only valid when Promoted is true."
     }
   ]
 }
