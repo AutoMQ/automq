@@ -25,6 +25,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 
 public class MessageIndexes {
     private static final List<Integer> DEFAULT_INDEX = Collections.singletonList(0);
@@ -48,5 +49,27 @@ public class MessageIndexes {
             indexes.add(ByteUtils.readVarint(buffer));
         }
         return new MessageIndexes(indexes);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null || getClass() != o.getClass()) {
+            return false;
+        }
+        MessageIndexes that = (MessageIndexes) o;
+        return Objects.equals(indexes, that.indexes);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(indexes);
+    }
+
+    @Override
+    public String toString() {
+        return "MessageIndexes" + indexes;
     }
 }

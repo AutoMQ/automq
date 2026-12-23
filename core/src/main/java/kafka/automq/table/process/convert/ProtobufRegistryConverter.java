@@ -47,7 +47,7 @@ public class ProtobufRegistryConverter implements Converter {
     private final Deserializer<Message> deserializer;
     private final SchemaResolutionResolver resolver;
 
-    private final Cache<Integer, Schema> avroSchemaCache = CacheBuilder.newBuilder()
+    private final Cache<String, Schema> avroSchemaCache = CacheBuilder.newBuilder()
         .expireAfterAccess(Duration.ofMinutes(20))
         .maximumSize(10000)
         .build();
@@ -76,14 +76,15 @@ public class ProtobufRegistryConverter implements Converter {
         }
         int schemaId = resolver.getSchemaId(topic, buffer);
         Message protoMessage = deserializer.deserialize(topic, null, buffer);
-        Schema schema = avroSchemaCache.getIfPresent(schemaId);
+        String schemaIdentity = schemaId + ":" + protoMessage.getDescriptorForType().getFullName();
+        Schema schema = avroSchemaCache.getIfPresent(schemaIdentity);
         if (schema == null) {
             ProtobufData protobufData = LogicalMapProtobufData.get();
             protobufData.addLogicalTypeConversion(new ProtoConversions.TimestampMicrosConversion());
             schema = protobufData.getSchema(protoMessage.getDescriptorForType());
-            avroSchemaCache.put(schemaId, schema);
+            avroSchemaCache.put(schemaIdentity, schema);
         }
         GenericRecord convert = ProtoToAvroConverter.convert(protoMessage, schema);
-        return new ConversionResult(convert, String.valueOf(schemaId));
+        return new ConversionResult(convert, schemaIdentity);
     }
 }

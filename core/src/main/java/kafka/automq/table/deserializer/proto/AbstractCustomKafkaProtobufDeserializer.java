@@ -20,6 +20,7 @@
 package kafka.automq.table.deserializer.proto;
 
 import kafka.automq.table.deserializer.SchemaResolutionResolver;
+import kafka.automq.table.deserializer.proto.schema.MessageIndexes;
 
 import org.apache.kafka.common.errors.InvalidConfigurationException;
 import org.apache.kafka.common.errors.SerializationException;
@@ -130,7 +131,7 @@ public abstract class AbstractCustomKafkaProtobufDeserializer<T extends Message>
     protected ProtobufSchemaWrapper processSchema(String topic, int schemaId, SchemaResolutionResolver.SchemaResolution resolution) {
         String subject = resolution.getSubject() == null ?
             getSubjectName(topic, isKey, null, null) : resolution.getSubject();
-        SchemaKey key = new SchemaKey(subject, schemaId);
+        SchemaKey key = new SchemaKey(subject, schemaId, resolution.getIndexes(), resolution.getMessageTypeName());
         try {
             CustomProtobufSchema schema = (CustomProtobufSchema) schemaRegistry.getSchemaBySubjectAndId(subject, schemaId);
             return schemaCache.computeIfAbsent(key, k -> {
@@ -147,10 +148,18 @@ public abstract class AbstractCustomKafkaProtobufDeserializer<T extends Message>
     protected static final class SchemaKey {
         private final String subject;
         private final int schemaId;
+        private final MessageIndexes indexes;
+        private final String messageTypeName;
 
         protected SchemaKey(String subject, int schemaId) {
+            this(subject, schemaId, null, null);
+        }
+
+        protected SchemaKey(String subject, int schemaId, MessageIndexes indexes, String messageTypeName) {
             this.subject = subject;
             this.schemaId = schemaId;
+            this.indexes = indexes;
+            this.messageTypeName = messageTypeName;
         }
 
         public String subject() {
@@ -161,6 +170,14 @@ public abstract class AbstractCustomKafkaProtobufDeserializer<T extends Message>
             return schemaId;
         }
 
+        public MessageIndexes indexes() {
+            return indexes;
+        }
+
+        public String messageTypeName() {
+            return messageTypeName;
+        }
+
         @Override
         public boolean equals(Object obj) {
             if (obj == this)
@@ -169,19 +186,23 @@ public abstract class AbstractCustomKafkaProtobufDeserializer<T extends Message>
                 return false;
             var that = (SchemaKey) obj;
             return Objects.equals(this.subject, that.subject) &&
-                this.schemaId == that.schemaId;
+                this.schemaId == that.schemaId &&
+                Objects.equals(this.indexes, that.indexes) &&
+                Objects.equals(this.messageTypeName, that.messageTypeName);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(subject, schemaId);
+            return Objects.hash(subject, schemaId, indexes, messageTypeName);
         }
 
         @Override
         public String toString() {
             return "SchemaKey[" +
                 "subject=" + subject + ", " +
-                "schemaId=" + schemaId + ']';
+                "schemaId=" + schemaId + ", " +
+                "indexes=" + indexes + ", " +
+                "messageTypeName=" + messageTypeName + ']';
         }
 
     }
