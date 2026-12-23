@@ -89,6 +89,7 @@ public class UpdateGroupHandler extends AdminApiHandler.Batched<CoordinatorKey, 
                 .setLinkId(groupSpec.linkId())
                 .setGroupId(this.groupId.idValue)
                 .setPromoted(groupSpec.promoted())
+                .setForce(groupSpec.force())
         );
     }
 
@@ -105,6 +106,9 @@ public class UpdateGroupHandler extends AdminApiHandler.Batched<CoordinatorKey, 
         final List<CoordinatorKey> groupsToUnmap = new ArrayList<>();
         AutomqUpdateGroupResponse response = (AutomqUpdateGroupResponse) abstractResponse;
         AutomqUpdateGroupResponseData data = response.data();
+        if (groupSpec.force() && !groupId.idValue.equals(data.groupId())) {
+            return ApiResult.failed(groupId, new IllegalStateException("Unexpected group in force promotion response"));
+        }
         Errors error = Errors.forCode(data.errorCode());
         if (error != Errors.NONE) {
             handleError(

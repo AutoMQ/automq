@@ -83,6 +83,7 @@ import org.apache.kafka.common.message.AlterUserScramCredentialsResponseData;
 import org.apache.kafka.common.message.ApiMessageType;
 import org.apache.kafka.common.message.ApiVersionsResponseData;
 import org.apache.kafka.common.message.ApiVersionsResponseData.ApiVersion;
+import org.apache.kafka.common.message.AutomqUpdateGroupResponseData;
 import org.apache.kafka.common.message.ConsumerGroupDescribeResponseData;
 import org.apache.kafka.common.message.CreateAclsResponseData;
 import org.apache.kafka.common.message.CreatePartitionsResponseData;
@@ -227,6 +228,8 @@ import org.apache.kafka.common.requests.UpdateFeaturesRequest;
 import org.apache.kafka.common.requests.UpdateFeaturesResponse;
 import org.apache.kafka.common.requests.WriteTxnMarkersRequest;
 import org.apache.kafka.common.requests.WriteTxnMarkersResponse;
+import org.apache.kafka.common.requests.s3.AutomqUpdateGroupRequest;
+import org.apache.kafka.common.requests.s3.AutomqUpdateGroupResponse;
 import org.apache.kafka.common.resource.PatternType;
 import org.apache.kafka.common.resource.ResourcePattern;
 import org.apache.kafka.common.resource.ResourcePatternFilter;
@@ -237,6 +240,7 @@ import org.apache.kafka.common.utils.Utils;
 import org.apache.kafka.test.MockMetricsReporter;
 import org.apache.kafka.test.TestUtils;
 
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -5286,6 +5290,57 @@ public class KafkaAdminClientTest {
             assertEquals(tp2PartitionReassignment.replicas(), tp2Result.replicas());
         }
     }
+
+    // AutoMQ inject start
+    /** The optional force flag must survive serialization without changing the group or link. */
+    @Tag("S3Unit")
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testUpdateGroupPromotion(boolean force) throws Exception {
+        try (AdminClientUnitTestEnv env = new AdminClientUnitTestEnv(mockCluster(1, 0))) {
+            env.kafkaClient().setNodeApiVersions(NodeApiVersions.create());
+            env.kafkaClient().prepareResponse(prepareFindCoordinatorResponse(Errors.NONE, env.cluster().controller()));
+            env.kafkaClient().prepareResponse(request -> {
+                AutomqUpdateGroupRequest update = (AutomqUpdateGroupRequest) request;
+                var data = AutomqUpdateGroupRequest.parse(update.serialize(), update.version()).data();
+                return GROUP_ID.equals(data.groupId()) && "link".equals(data.linkId()) && data.promoted() && data.force() == force;
+            }, new AutomqUpdateGroupResponse(new AutomqUpdateGroupResponseData().setGroupId(GROUP_ID)));
+            UpdateGroupSpec spec = new UpdateGroupSpec().linkId("link").promoted(true);
+            if (force)
+                spec.force(true);
+            assertNull(env.adminClient().updateGroup(GROUP_ID, spec, new UpdateGroupOptions()).all().get());
+        }
+    }
+
+    /** A success response for another group must not confirm force promotion. */
+    @Tag("S3Unit")
+    @Test
+    public void testUpdateGroupRejectsMismatchedForceResponse() throws Exception {
+        try (AdminClientUnitTestEnv env = new AdminClientUnitTestEnv(mockCluster(1, 0))) {
+            env.kafkaClient().setNodeApiVersions(NodeApiVersions.create());
+            env.kafkaClient().prepareResponse(prepareFindCoordinatorResponse(Errors.NONE, env.cluster().controller()));
+            env.kafkaClient().prepareResponse(new AutomqUpdateGroupResponse(new AutomqUpdateGroupResponseData().setGroupId("other")));
+            UpdateGroupSpec spec = new UpdateGroupSpec().linkId("link").promoted(true).force(true);
+            TestUtils.assertFutureThrows(env.adminClient().updateGroup(GROUP_ID, spec, new UpdateGroupOptions()).all(), IllegalStateException.class);
+        }
+    }
+
+    /** Force requests follow coordinator changes and surface the target broker's authorization error. */
+    @Tag("S3Unit")
+    @Test
+    public void testUpdateGroupForceCoordinatorRemap() throws Exception {
+        try (AdminClientUnitTestEnv env = new AdminClientUnitTestEnv(mockCluster(1, 0))) {
+            env.kafkaClient().setNodeApiVersions(NodeApiVersions.create());
+            for (Errors error : List.of(Errors.NOT_COORDINATOR, Errors.COORDINATOR_NOT_AVAILABLE, Errors.GROUP_AUTHORIZATION_FAILED)) {
+                env.kafkaClient().prepareResponse(prepareFindCoordinatorResponse(Errors.NONE, env.cluster().controller()));
+                env.kafkaClient().prepareResponse(request -> ((AutomqUpdateGroupRequest) request).data().force(),
+                    new AutomqUpdateGroupResponse(new AutomqUpdateGroupResponseData().setGroupId(GROUP_ID).setErrorCode(error.code())));
+            }
+            UpdateGroupSpec spec = new UpdateGroupSpec().linkId("link").promoted(true).force(true);
+            TestUtils.assertFutureThrows(env.adminClient().updateGroup(GROUP_ID, spec, new UpdateGroupOptions()).all(), GroupAuthorizationException.class);
+        }
+    }
+    // AutoMQ inject end
 
     @Test
     public void testAlterConsumerGroupOffsets() throws Exception {

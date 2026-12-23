@@ -24,6 +24,7 @@ import java.util.Objects;
 public class UpdateGroupSpec {
     private String linkId;
     private boolean promoted;
+    private boolean force;
 
     public UpdateGroupSpec linkId(String linkId) {
         this.linkId = linkId;
@@ -35,12 +36,23 @@ public class UpdateGroupSpec {
         return this;
     }
 
+    /** Requests forced promotion when {@link #promoted()} is true. Requires broker support. */
+    public UpdateGroupSpec force(boolean force) {
+        this.force = force;
+        return this;
+    }
+
     public String linkId() {
         return linkId;
     }
 
     public boolean promoted() {
         return promoted;
+    }
+
+    /** Returns whether forced promotion was requested. Defaults to false. */
+    public boolean force() {
+        return force;
     }
 
     @Override
@@ -50,12 +62,12 @@ public class UpdateGroupSpec {
         if (o == null || getClass() != o.getClass())
             return false;
         UpdateGroupSpec spec = (UpdateGroupSpec) o;
-        return promoted == spec.promoted && Objects.equals(linkId, spec.linkId);
+        return promoted == spec.promoted && force == spec.force && Objects.equals(linkId, spec.linkId);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(linkId, promoted);
+        return Objects.hash(linkId, promoted, force);
     }
 
     @Override
@@ -63,6 +75,7 @@ public class UpdateGroupSpec {
         return "UpdateGroupsSpec{" +
             "linkId='" + linkId + '\'' +
             ", promoted=" + promoted +
+            ", force=" + force +
             '}';
     }
 }
