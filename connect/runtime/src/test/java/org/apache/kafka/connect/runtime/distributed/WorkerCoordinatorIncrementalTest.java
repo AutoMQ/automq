@@ -31,9 +31,11 @@ import org.apache.kafka.connect.storage.KafkaConfigBackingStore;
 import org.apache.kafka.connect.util.ConnectorTaskId;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -49,6 +51,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.apache.kafka.common.message.JoinGroupRequestData.JoinGroupRequestProtocol;
@@ -537,6 +540,98 @@ public class WorkerCoordinatorIncrementalTest {
 
         verify(configStorage, times(configStorageCalls)).snapshot();
     }
+
+    // AutoMQ inject start
+    /**
+     * A new leader revokes the surplus from a legacy layout. A different leader, with either
+     * policy, must be able to recover the released IDs from member metadata alone.
+     */
+    @Tag("S3Unit")
+    @ParameterizedTest
+    @CsvSource({"COMPATIBLE, true", "COMPATIBLE, false", "SESSIONED, true", "SESSIONED, false"})
+    public void testLeaderChangeBetweenRevocationAndReassignment(ConnectProtocolCompatibility protocol,
+                                                                boolean successorEnabled) {
+        init(protocol);
+        when(configStorage.snapshot()).thenReturn(configState1);
+        MockRebalanceListener followerListener = new MockRebalanceListener();
+        WorkerCoordinator follower = new WorkerCoordinator(rebalanceConfig, new LogContext(), consumerClient,
+                metrics, "follower", time, memberUrl, configStorage, followerListener, protocol, rebalanceDelay,
+                successorEnabled);
+        Map<String, WorkerCoordinator> workers = Map.of(leaderId, coordinator, memberId, follower);
+        // Each worker owns all four tasks of one connector. The total is already balanced.
+        for (String id : workers.keySet()) {
+            String connector = id.equals(leaderId) ? connectorId1 : connectorId2;
+            ExtendedAssignment initial = new ExtendedAssignment(protocol.protocolVersion(), ExtendedAssignment.NO_ERROR,
+                    leaderId, leaderUrl, offset, List.of(connector), configState1.tasks(connector), List.of(), List.of(), 0);
+            workers.get(id).onJoinComplete(generationId, id, protocol.protocol(),
+                    IncrementalCooperativeConnectProtocol.serializeAssignment(initial, protocol != COMPATIBLE));
+        }
+        if (!successorEnabled) {
+            // The legacy leader sees no reason to move a task.
+            completeRound(workers, memberId, protocol, 0, 0);
+        }
+        completeRound(workers, leaderId, protocol, 2, 0);
+        assertEquals(configState1.tasks(connectorId1).subList(0, 2), rebalanceListener.assignment.tasks());
+        assertEquals(configState1.tasks(connectorId2).subList(0, 2), followerListener.assignment.tasks());
+        completeRound(workers, memberId, protocol, 0, 2);
+        List<MockRebalanceListener> listeners = List.of(rebalanceListener, followerListener);
+        assertFullOwnership(listeners);
+
+        // A legacy successor may have restored the old skew. The returning leader still
+        // remembers its last revocation, so Kafka backs off before it can revoke again.
+        int surplus = (int) rebalanceListener.assignment.tasks().stream()
+                .filter(t -> connectorId1.equals(t.connector())).count() - 2;
+        if (!successorEnabled && surplus > 0) {
+            completeRound(workers, leaderId, protocol, 0, 0);
+            int delay = rebalanceListener.assignment.delay();
+            assertTrue(delay > 0 && delay <= rebalanceDelay);
+            assertEquals(delay, followerListener.assignment.delay());
+            assertFullOwnership(listeners);
+            time.sleep(delay);
+            completeRound(workers, leaderId, protocol, surplus, 0);
+            assertEquals(0, rebalanceListener.assignment.delay());
+            completeRound(workers, leaderId, protocol, 0, surplus);
+        }
+        for (MockRebalanceListener listener : listeners) {
+            assertEquals(2, listener.assignment.tasks().stream().filter(t -> connectorId1.equals(t.connector())).count());
+        }
+        completeRound(workers, memberId, protocol, 0, 0);
+        assertFullOwnership(listeners);
+        verify(configStorage, times(configStorageCalls)).snapshot();
+    }
+
+    private void assertFullOwnership(List<MockRebalanceListener> listeners) {
+        List<ConnectorTaskId> all = new ArrayList<>();
+        for (MockRebalanceListener listener : listeners) {
+            assertEquals(4, listener.assignment.tasks().size());
+            all.addAll(listener.assignment.tasks());
+        }
+        assertEquals(8, Set.copyOf(all).size());
+        assertTrue(all.containsAll(configState1.tasks(connectorId1)));
+        assertTrue(all.containsAll(configState1.tasks(connectorId2)));
+    }
+
+    private void completeRound(Map<String, WorkerCoordinator> workers, String leader,
+                               ConnectProtocolCompatibility protocol, int revoked, int assigned) {
+        List<JoinGroupResponseMember> members = new ArrayList<>();
+        workers.forEach((id, worker) -> members.add(new JoinGroupResponseMember().setMemberId(id)
+                .setMetadata(worker.metadata().find(protocol.protocol()).metadata())));
+        configStorageCalls += workers.size();
+        Map<String, ByteBuffer> responses = workers.get(leader).onLeaderElected(leader, protocol.protocol(), members, false);
+        assertEquals(workers.keySet(), responses.keySet());
+        generationId++;
+        responses.forEach((id, buffer) -> {
+            ExtendedAssignment delta = IncrementalCooperativeConnectProtocol.deserializeAssignment(buffer.duplicate());
+            assertEquals(ExtendedAssignment.NO_ERROR, delta.error());
+            assertEquals(protocol.protocolVersion(), delta.version());
+            assertEquals(revoked, delta.revokedTasks().size());
+            assertEquals(assigned, delta.tasks().size());
+            assertTrue(delta.connectors().isEmpty());
+            assertTrue(delta.revokedConnectors().isEmpty());
+            workers.get(id).onJoinComplete(generationId, id, protocol.protocol(), buffer);
+        });
+    }
+    // AutoMQ inject end
 
     private static class MockRebalanceListener implements WorkerRebalanceListener {
         public ExtendedAssignment assignment = null;

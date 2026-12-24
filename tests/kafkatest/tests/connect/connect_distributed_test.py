@@ -691,6 +691,103 @@ class ConnectDistributedTest(Test):
             node.account.ssh("echo -e -n " + repr(self.SECOND_INPUTS) + " >> " + self.INPUT_FILE)
         wait_until(lambda: self._validate_file_output(self.FIRST_INPUT_LIST + self.SECOND_INPUT_LIST), timeout_sec=300, err_msg="Sink output file never converged to the same state as the input file")
 
+    # AutoMQ inject start
+    @cluster(num_nodes=5)
+    @matrix(connect_protocol=['sessioned', 'compatible'], metadata_quorum=[quorum.isolated_kraft])
+    def test_connector_aware_assignment(self, connect_protocol, metadata_quorum):
+        """Roll from the legacy policy to the default, then rebalance after worker and task count changes."""
+        self.CONNECT_PROTOCOL = connect_protocol
+        self.SCHEDULED_REBALANCE_MAX_DELAY_MS = "1000"
+        self.setup_services(num_workers=3)
+
+        def worker_config(node):
+            return self.render("connect-distributed.properties", node=node)
+
+        self.cc.set_configs(lambda node: worker_config(node) + "\nautomq.connect.connector.aware.assignment.enable=false\n")
+        self.cc.start()
+        nodes = self.cc.nodes
+        sources = [VerifiableSource(self.cc, name=name, topic=self.TOPIC, tasks=6, throughput=10)
+                   for name in ('source-a', 'source-b')]
+        for source in sources:
+            source.start()
+            wait_until(lambda: self.is_running(source), timeout_sec=60,
+                       err_msg="Failed to start " + source.name)
+        before_roll = self._await_source_offsets(sources)
+
+        # Only newly started workers pick up the default. Keep the group and all internal topics.
+        self.cc.set_configs(worker_config)
+        for node in nodes:
+            self._restart_worker(node)
+            wait_until(lambda: all(self.is_running(source, node) for source in sources), timeout_sec=60,
+                       err_msg="Tasks did not recover after restarting " + node.account.hostname)
+        self._await_balanced_sources(sources, nodes)
+        # The first increase can come from an outgoing worker's final flush.
+        after_roll = self._await_source_offsets(sources, before_roll)
+        self._await_source_offsets(sources, after_roll)
+
+        # Each survivor holds (3, 3). On expansion the legacy policy can revoke two IDs from
+        # the same connector per worker, balancing totals but leaving that connector skewed.
+        self.cc.stop_node(nodes[-1])
+        self._await_balanced_sources(sources, nodes[:-1])
+        self.cc.start_node(nodes[-1])
+        self._await_balanced_sources(sources, nodes)
+
+        # Include workers with no tasks of one source, and exercise non-divisible quotas.
+        for source, count in zip(sources, (1, 5)):
+            config = self.cc.get_connector_config(source.name)
+            config['tasks.max'] = str(count)
+            self.cc.set_connector_config(source.name, config)
+            source.tasks = count
+            self._await_balanced_sources(sources, nodes)
+
+    def _await_balanced_sources(self, sources, nodes):
+        workers = {'%s:%s' % (node.account.hostname, self.cc.CONNECT_REST_PORT) for node in nodes}
+        statuses = {}
+
+        def balanced():
+            totals = Counter(dict.fromkeys(workers, 0))
+            for source in sources:
+                # The service's default random REST endpoint can be the stopped worker.
+                status = self._connector_status(source.name, nodes[0])
+                statuses[source.name] = status
+                if not self._connector_has_state(status, 'RUNNING') or status['connector']['worker_id'] not in workers:
+                    return False
+                if not self._all_tasks_have_state(status, source.tasks, 'RUNNING'):
+                    return False
+                if sorted(task['id'] for task in status['tasks']) != list(range(source.tasks)):
+                    return False
+                counts = Counter(dict.fromkeys(workers, 0))
+                counts.update(task['worker_id'] for task in status['tasks'])
+                if counts.keys() != workers or max(counts.values()) - min(counts.values()) > 1:
+                    return False
+                totals.update(counts)
+            return max(totals.values()) - min(totals.values()) <= 1
+
+        wait_until(balanced, timeout_sec=60, backoff_sec=1,
+                   err_msg=lambda: "Unbalanced assignment on %s: %s" % (workers, statuses))
+
+    def _await_source_offsets(self, sources, previous=None):
+        """Require a new committed sequence number for every VerifiableSource task."""
+        expected = {(source.name, task) for source in sources for task in range(source.tasks)}
+        offsets = {}
+
+        def advanced():
+            offsets.clear()
+            try:
+                for source in sources:
+                    for entry in self.cc.get_connector_offsets(source.name):
+                        offsets[source.name, entry['partition']['id']] = entry['offset']['seqno']
+            except ConnectRestError:
+                return False
+            return offsets.keys() == expected and all(
+                offsets[key] > (previous[key] if previous else 0) for key in expected
+            )
+
+        wait_until(advanced, timeout_sec=60, backoff_sec=1,
+                   err_msg=lambda: "Source offsets did not advance from %s to %s" % (previous, offsets))
+        return offsets
+    # AutoMQ inject end
+
     @cluster(num_nodes=6)
     @matrix(
         clean=[True, False],

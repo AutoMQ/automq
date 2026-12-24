@@ -86,6 +86,24 @@ public class WorkerCoordinator extends AbstractCoordinator implements Closeable 
                              WorkerRebalanceListener listener,
                              ConnectProtocolCompatibility protocolCompatibility,
                              int maxDelay) {
+        // AutoMQ inject start
+        this(config, logContext, client, metrics, metricGrpPrefix, time, restUrl, configStorage, listener,
+                protocolCompatibility, maxDelay, DistributedConfig.CONNECTOR_AWARE_ASSIGNMENT_ENABLE_DEFAULT);
+    }
+
+    WorkerCoordinator(GroupRebalanceConfig config,
+                      LogContext logContext,
+                      ConsumerNetworkClient client,
+                      Metrics metrics,
+                      String metricGrpPrefix,
+                      Time time,
+                      String restUrl,
+                      ConfigBackingStore configStorage,
+                      WorkerRebalanceListener listener,
+                      ConnectProtocolCompatibility protocolCompatibility,
+                      int maxDelay,
+                      boolean connectorAwareAssignment) {
+        // AutoMQ inject end
         super(config,
               logContext,
               client,
@@ -100,7 +118,9 @@ public class WorkerCoordinator extends AbstractCoordinator implements Closeable 
         this.listener = listener;
         this.rejoinRequested = false;
         this.protocolCompatibility = protocolCompatibility;
-        this.incrementalAssignor = new IncrementalCooperativeAssignor(logContext, time, maxDelay);
+        // AutoMQ inject start
+        this.incrementalAssignor = new IncrementalCooperativeAssignor(logContext, time, maxDelay, connectorAwareAssignment);
+        // AutoMQ inject end
         this.eagerAssignor = new EagerAssignor(logContext);
         this.currentConnectProtocol = protocolCompatibility;
         this.coordinatorDiscoveryTimeoutMs = config.heartbeatIntervalMs;
