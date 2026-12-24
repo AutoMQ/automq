@@ -31,6 +31,8 @@ import org.apache.kafka.connect.util.ConnectorTaskId;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
@@ -95,6 +97,13 @@ public class IncrementalCooperativeAssignorTest {
         assignor.previousGenerationId = generationId;
     }
 
+    // AutoMQ inject start
+    private void initAssignor(boolean connectorAware) {
+        assignor = new IncrementalCooperativeAssignor(new LogContext(), time, rebalanceDelay, connectorAware);
+        assignor.previousGenerationId = generationId;
+    }
+    // AutoMQ inject end
+
     @Test
     public void testTaskAssignmentWhenWorkerJoins() {
         // Customize assignor for this test case
@@ -131,11 +140,15 @@ public class IncrementalCooperativeAssignorTest {
         assertEmptyAssignment();
     }
 
-    @Test
-    public void testAssignmentsWhenWorkersJoinAfterRevocations()  {
+    // AutoMQ inject start
+    /** Successive joins must respect revocation backoff under both policies. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testAssignmentsWhenWorkersJoinAfterRevocations(boolean connectorAware) {
         // Customize assignor for this test case
         time = new MockTime();
-        initAssignor();
+        initAssignor(connectorAware);
+        // AutoMQ inject end
 
         addNewConnector("connector3", 4);
         // First assignment with 1 worker and 3 connectors configured but not yet assigned
@@ -162,7 +175,9 @@ public class IncrementalCooperativeAssignorTest {
         assertTrue(assignor.delay > 0);
         assertWorkers("worker1", "worker2", "worker3");
         assertConnectorAllocations(0, 1, 2);
-        assertTaskAllocations(3, 3, 6);
+        // AutoMQ inject start
+        assertTaskAllocations(connectorAware ? new int[] {2, 4, 6} : new int[] {3, 3, 6});
+        // AutoMQ inject end
 
         // Fourth assignment and a fourth worker joining
         // after first revoking rebalance is expired. We should revoke.
@@ -171,16 +186,27 @@ public class IncrementalCooperativeAssignorTest {
         performStandardRebalance();
         assertWorkers("worker1", "worker2", "worker3", "worker4");
         assertConnectorAllocations(0, 0, 1, 1);
-        assertTaskAllocations(0, 3, 3, 3);
+        // AutoMQ inject start
+        assertTaskAllocations(connectorAware ? new int[] {0, 2, 3, 3} : new int[] {0, 3, 3, 3});
+        // AutoMQ inject end
 
         // Fifth assignment and a fifth worker joining after a revoking rebalance.
-        // We shouldn't revoke and set a delay > initial interval
         addNewEmptyWorkers("worker5");
         performStandardRebalance();
-        assertTrue(assignor.delay > 40);
+        // AutoMQ inject start
+        // The connector-aware quotas can place the released IDs without another revocation.
+        if (connectorAware) {
+            assertNoRevocations();
+            assertDelay(0);
+        } else {
+            assertTrue(assignor.delay > 40);
+        }
+        // AutoMQ inject end
         assertWorkers("worker1", "worker2", "worker3", "worker4", "worker5");
         assertConnectorAllocations(0, 0, 1, 1, 1);
-        assertTaskAllocations(1, 2, 3, 3, 3);
+        // AutoMQ inject start
+        assertTaskAllocations(connectorAware ? new int[] {2, 2, 2, 3, 3} : new int[] {1, 2, 3, 3, 3});
+        // AutoMQ inject end
 
         // Sixth assignment with sixth worker joining after the expiry.
         // Should revoke
@@ -190,7 +216,9 @@ public class IncrementalCooperativeAssignorTest {
         assertDelay(0);
         assertWorkers("worker1", "worker2", "worker3", "worker4", "worker5", "worker6");
         assertConnectorAllocations(0, 0, 0, 1, 1, 1);
-        assertTaskAllocations(0, 1, 2, 2, 2, 2);
+        // AutoMQ inject start
+        assertTaskAllocations(connectorAware ? new int[] {0, 2, 2, 2, 2, 2} : new int[] {0, 1, 2, 2, 2, 2});
+        // AutoMQ inject end
 
         // Follow up rebalance since there were revocations
         performStandardRebalance();
@@ -200,12 +228,16 @@ public class IncrementalCooperativeAssignorTest {
         assertBalancedAndCompleteAllocation();
     }
 
-    @Test
-    public void testImmediateRevocationsWhenMaxDelayIs0()  {
+    // AutoMQ inject start
+    /** A zero delay permits a second revocation even before all released tasks can be placed. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testImmediateRevocationsWhenMaxDelayIs0(boolean connectorAware) {
         // Customize assignor for this test case
         rebalanceDelay = 0;
         time = new MockTime();
-        initAssignor();
+        initAssignor(connectorAware);
+        // AutoMQ inject end
 
         addNewConnector("connector3", 4);
         // First assignment with 1 worker and 3 connectors configured but not yet assigned
@@ -231,7 +263,9 @@ public class IncrementalCooperativeAssignorTest {
         assertDelay(0);
         assertWorkers("worker1", "worker2", "worker3");
         assertConnectorAllocations(0, 1, 1);
-        assertTaskAllocations(3, 3, 4);
+        // AutoMQ inject start
+        assertTaskAllocations(connectorAware ? new int[] {2, 4, 4} : new int[] {3, 3, 4});
+        // AutoMQ inject end
 
         // Follow up rebalance post revocations
         performStandardRebalance();
@@ -242,11 +276,15 @@ public class IncrementalCooperativeAssignorTest {
         assertBalancedAndCompleteAllocation();
     }
 
-    @Test
-    public void testSuccessiveRevocationsWhenMaxDelayIsEqualToExpBackOffInitialInterval() {
+    // AutoMQ inject start
+    /** The configured delay caps backoff even while assigning released tasks. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSuccessiveRevocationsWhenMaxDelayIsEqualToExpBackOffInitialInterval(boolean connectorAware) {
         // Customize assignor for this test case
         rebalanceDelay = 1;
-        initAssignor();
+        initAssignor(connectorAware);
+        // AutoMQ inject end
 
         addNewConnector("connector3", 4);
         // First assignment with 1 worker and 3 connectors configured but not yet assigned
@@ -272,14 +310,20 @@ public class IncrementalCooperativeAssignorTest {
         assertDelay(1);
         assertWorkers("worker1", "worker2", "worker3");
         assertConnectorAllocations(0, 1, 2);
-        assertTaskAllocations(3, 3, 6);
+        // AutoMQ inject start
+        assertTaskAllocations(connectorAware ? new int[] {2, 4, 6} : new int[] {3, 3, 6});
+        // AutoMQ inject end
     }
 
-    @Test
-    public void testWorkerJoiningDuringDelayedRebalance() {
+    // AutoMQ inject start
+    /** Early joins cannot trigger more revocations before the delay expires. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testWorkerJoiningDuringDelayedRebalance(boolean connectorAware) {
         // Customize assignor for this test case
         time = new MockTime();
-        initAssignor();
+        initAssignor(connectorAware);
+        // AutoMQ inject end
 
         addNewConnector("connector3", 4);
         // First assignment with 1 worker and 3 connectors configured but not yet assigned
@@ -307,7 +351,9 @@ public class IncrementalCooperativeAssignorTest {
         assertWorkers("worker1", "worker2", "worker3");
         assertNoRevocations();
         assertConnectorAllocations(0, 1, 2);
-        assertTaskAllocations(3, 3, 6);
+        // AutoMQ inject start
+        assertTaskAllocations(connectorAware ? new int[] {2, 4, 6} : new int[] {3, 3, 6});
+        // AutoMQ inject end
 
         // Fourth assignment and a fourth worker joining
         // while delayed rebalance is active. We should not revoke
@@ -318,7 +364,9 @@ public class IncrementalCooperativeAssignorTest {
         assertWorkers("worker1", "worker2", "worker3", "worker4");
         assertNoRevocations();
         assertConnectorAllocations(0, 0, 1, 2);
-        assertTaskAllocations(0, 3, 3, 6);
+        // AutoMQ inject start
+        assertTaskAllocations(connectorAware ? new int[] {0, 2, 4, 6} : new int[] {0, 3, 3, 6});
+        // AutoMQ inject end
 
         // Fifth assignment and a fifth worker joining
         // after the delay has expired. We should perform load-balancing
@@ -718,7 +766,10 @@ public class IncrementalCooperativeAssignorTest {
     @Test
     public void testLostAssignmentHandlingWhenWorkerBounces() {
         time = new MockTime();
-        initAssignor();
+        // AutoMQ inject start
+        // Only the legacy policy directly assigns lost tasks to candidate workers.
+        initAssignor(false);
+        // AutoMQ inject end
 
         assertTrue(assignor.candidateWorkersForReassignment.isEmpty());
         assertEquals(0, assignor.scheduledRebalance);
@@ -872,7 +923,10 @@ public class IncrementalCooperativeAssignorTest {
     public void testLostAssignmentHandlingWithMoreThanOneCandidates() {
         // Customize assignor for this test case
         time = new MockTime();
-        initAssignor();
+        // AutoMQ inject start
+        // Only the legacy policy directly assigns lost tasks to candidate workers.
+        initAssignor(false);
+        // AutoMQ inject end
 
         assertTrue(assignor.candidateWorkersForReassignment.isEmpty());
         assertEquals(0, assignor.scheduledRebalance);
@@ -1119,8 +1173,13 @@ public class IncrementalCooperativeAssignorTest {
         assertBalancedAndCompleteAllocation();
     }
 
-    @Test
-    public void testTaskAssignmentWhenTasksDuplicatedInWorkerAssignment() {
+    // AutoMQ inject start
+    /** Both policies revoke duplicates. A connector-aware leader also releases the other connector's surplus. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testTaskAssignmentWhenTasksDuplicatedInWorkerAssignment(boolean connectorAware) {
+        initAssignor(connectorAware);
+        // AutoMQ inject end
         // First assignment with 1 worker and 2 connectors configured but not yet assigned
         performStandardRebalance();
         assertDelay(0);
@@ -1135,7 +1194,9 @@ public class IncrementalCooperativeAssignorTest {
         assertDelay(0);
         assertWorkers("worker1", "worker2");
         assertConnectorAllocations(0, 1);
-        assertTaskAllocations(0, 4);
+        // AutoMQ inject start
+        assertTaskAllocations(connectorAware ? new int[] {0, 2} : new int[] {0, 4});
+        // AutoMQ inject end
 
         // Third assignment after revocations
         performStandardRebalance();

@@ -1,6 +1,7 @@
 connect_test_suite:
   included:
     - ../kafkatest/tests/connect/connect_distributed_test.py::ConnectDistributedTest.test_bounce
+    - ../kafkatest/tests/connect/connect_distributed_test.py::ConnectDistributedTest.test_connector_aware_assignment
     - ../kafkatest/tests/connect/connect_distributed_test.py::ConnectDistributedTest.test_exactly_once_source
     - ../kafkatest/tests/connect/connect_distributed_test.py::ConnectDistributedTest.test_file_source_and_sink
     - ../kafkatest/tests/connect/connect_distributed_test.py::ConnectDistributedTest.test_transformations

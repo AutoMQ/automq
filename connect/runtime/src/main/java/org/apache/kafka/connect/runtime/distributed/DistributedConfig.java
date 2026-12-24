@@ -181,6 +181,15 @@ public class DistributedConfig extends WorkerConfig {
     public static final String CONNECT_PROTOCOL_DOC = "Compatibility mode for Kafka Connect Protocol";
     public static final String CONNECT_PROTOCOL_DEFAULT = ConnectProtocolCompatibility.SESSIONED.toString();
 
+    // AutoMQ inject start
+    public static final String CONNECTOR_AWARE_ASSIGNMENT_ENABLE_CONFIG = "automq.connect.connector.aware.assignment.enable";
+    public static final boolean CONNECTOR_AWARE_ASSIGNMENT_ENABLE_DEFAULT = true;
+    private static final String CONNECTOR_AWARE_ASSIGNMENT_ENABLE_DOC =
+            "Balance each connector's tasks as well as the total task count across workers during incremental "
+                    + "cooperative rebalances. Set to false to restore total-count-only task balancing. "
+                    + "The group leader's setting applies. Changes require a worker restart.";
+    // AutoMQ inject end
+
     /**
      * <code>scheduled.rebalance.max.delay.ms</code>
      */
@@ -479,6 +488,13 @@ public class DistributedConfig extends WorkerConfig {
                                 .collect(Collectors.joining(", ", "[", "]"))),
                     ConfigDef.Importance.LOW,
                     CONNECT_PROTOCOL_DOC)
+            // AutoMQ inject start
+            .define(CONNECTOR_AWARE_ASSIGNMENT_ENABLE_CONFIG,
+                    ConfigDef.Type.BOOLEAN,
+                    CONNECTOR_AWARE_ASSIGNMENT_ENABLE_DEFAULT,
+                    ConfigDef.Importance.LOW,
+                    CONNECTOR_AWARE_ASSIGNMENT_ENABLE_DOC)
+            // AutoMQ inject end
             .define(SCHEDULED_REBALANCE_MAX_DELAY_MS_CONFIG,
                     ConfigDef.Type.INT,
                     SCHEDULED_REBALANCE_MAX_DELAY_MS_DEFAULT,

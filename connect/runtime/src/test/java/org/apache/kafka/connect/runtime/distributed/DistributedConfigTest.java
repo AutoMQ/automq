@@ -21,6 +21,7 @@ import org.apache.kafka.clients.CommonClientConfigs;
 import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.common.security.auth.SecurityProtocol;
 
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -73,6 +74,24 @@ public class DistributedConfigTest {
         result.put(DistributedConfig.VALUE_CONVERTER_CLASS_CONFIG, "org.apache.kafka.connect.json.JsonConverter");
         return result;
     }
+
+    // AutoMQ inject start
+    /** The strategy is on by default and accepts a worker-level rollback override. */
+    @Tag("S3Unit")
+    @Test
+    public void shouldConfigureConnectorAwareAssignment() {
+        Map<String, String> props = configs();
+        String key = DistributedConfig.CONNECTOR_AWARE_ASSIGNMENT_ENABLE_CONFIG;
+        assertEquals("automq.connect.connector.aware.assignment.enable", key);
+        assertTrue(new DistributedConfig(props).getBoolean(key));
+
+        props.put(key, "false");
+        assertFalse(new DistributedConfig(props).getBoolean(key));
+
+        props.put(key, "invalid");
+        assertThrows(ConfigException.class, () -> new DistributedConfig(props));
+    }
+    // AutoMQ inject end
 
     @Test
     public void shouldCreateKeyGeneratorWithDefaultSettings() {

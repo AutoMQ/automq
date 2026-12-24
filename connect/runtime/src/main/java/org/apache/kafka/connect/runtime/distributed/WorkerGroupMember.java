@@ -143,7 +143,10 @@ public class WorkerGroupMember {
                     configStorage,
                     listener,
                     ConnectProtocolCompatibility.compatibility(config.getString(DistributedConfig.CONNECT_PROTOCOL_CONFIG)),
-                    config.getInt(DistributedConfig.SCHEDULED_REBALANCE_MAX_DELAY_MS_CONFIG));
+                    // AutoMQ inject start
+                    config.getInt(DistributedConfig.SCHEDULED_REBALANCE_MAX_DELAY_MS_CONFIG),
+                    config.getBoolean(DistributedConfig.CONNECTOR_AWARE_ASSIGNMENT_ENABLE_CONFIG));
+                    // AutoMQ inject end
 
             AppInfoParser.registerAppInfo(JMX_PREFIX, clientId, metrics, time.milliseconds());
             log.debug("Connect group member created");
