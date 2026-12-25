@@ -439,6 +439,13 @@ public class S3StreamClient implements StreamClient {
             return stream.isClosed();
         }
 
+        /**
+         * Whether the underlying stream has been fenced and must stop background writes.
+         */
+        public boolean isFenced() {
+            return stream.isFenced();
+        }
+
         // Owns the per-stream compaction state and its queued/running task.
         class Compaction implements Runnable {
             private long lastMinorCompactionTimestamp = System.currentTimeMillis();
@@ -456,7 +463,7 @@ public class S3StreamClient implements StreamClient {
 
             synchronized void compact(CompactionHint hint, long now) {
                 if (activeCompactionType != null || streamObjectCompactionExecutor.isShutdown()
-                    || isClosed() || stream.snapshotRead() || now - openedTimestamp < COMPACTION_COOLDOWN_AFTER_OPEN_STREAM) {
+                    || isClosed() || isFenced() || stream.snapshotRead() || now - openedTimestamp < COMPACTION_COOLDOWN_AFTER_OPEN_STREAM) {
                     return;
                 }
                 StreamObjectCompactor.CompactionType type;
@@ -500,7 +507,7 @@ public class S3StreamClient implements StreamClient {
                 }
                 boolean attempted = false;
                 try {
-                    if (streamObjectCompactionExecutor.isShutdown() || isClosed()) {
+                    if (streamObjectCompactionExecutor.isShutdown() || isClosed() || isFenced()) {
                         return;
                     }
                     attempted = true;
@@ -562,7 +569,7 @@ public class S3StreamClient implements StreamClient {
                         || object.endOffset() <= protectedStart || object.startOffset() >= protectedEnd);
                 }
                 taskBuilder.build().compact(compactionType);
-                if (config.version().isStreamArchiveSupported()) {
+                if (config.version().isStreamArchiveSupported() && !isClosed() && !isFenced()) {
                     int objectsCountAfterCompaction = objectManager.getObjectsCount().join();
                     archive(archivePressure(objectsCountAfterCompaction, MAJOR_V1_COMPACTION_MAX_OBJECT_THRESHOLD));
                 }
@@ -570,7 +577,7 @@ public class S3StreamClient implements StreamClient {
         }
 
         private void archive(StreamObjectArchiveTask.Pressure pressure) {
-            if (isClosed() || stream.snapshotRead()
+            if (isClosed() || isFenced() || stream.snapshotRead()
                 || System.currentTimeMillis() - openedTimestamp < COMPACTION_COOLDOWN_AFTER_OPEN_STREAM) {
                 return;
             }

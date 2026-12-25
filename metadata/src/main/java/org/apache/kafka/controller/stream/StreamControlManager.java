@@ -71,6 +71,8 @@ import org.apache.kafka.controller.ReplicationControlManager;
 import org.apache.kafka.metadata.stream.NodeWALUncommittedOffset;
 import org.apache.kafka.metadata.stream.NodeWALUncommittedOffsetsRecords;
 import org.apache.kafka.metadata.stream.RangeMetadata;
+import org.apache.kafka.metadata.stream.S3Object;
+import org.apache.kafka.metadata.stream.S3ObjectState;
 import org.apache.kafka.metadata.stream.S3StreamArchiveMetadata;
 import org.apache.kafka.metadata.stream.S3StreamEndOffsetsCodec;
 import org.apache.kafka.metadata.stream.S3StreamObject;
@@ -123,6 +125,7 @@ import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 
 import static com.automq.stream.s3.metadata.ObjectUtils.NOOP_OBJECT_ID;
+import static com.automq.stream.s3.metadata.ObjectUtils.NOOP_OFFSET;
 
 /**
  * The StreamControlManager manages all Stream's lifecycle, such as create, open, delete, etc.
@@ -1113,6 +1116,9 @@ public class StreamControlManager {
         long committedTs = System.currentTimeMillis();
 
         if (overlapsArchiveProtectedRange(data)) {
+            if (nodeEpochCheck(nodeId, nodeEpoch) == Errors.NONE) {
+                return rejectCompaction(data, Errors.STREAM_ARCHIVE_STATE_CONFLICT);
+            }
             resp.setErrorCode(Errors.STREAM_ARCHIVE_STATE_CONFLICT.code());
             return ControllerResult.of(Collections.emptyList(), resp);
         }
@@ -1135,6 +1141,9 @@ public class StreamControlManager {
             // verify stream ownership
             Errors authResult = streamOwnershipCheck(streamId, streamEpoch, nodeId, "CommitStreamObject");
             if (authResult != Errors.NONE) {
+                if (authResult == Errors.STREAM_FENCED || authResult == Errors.STREAM_NOT_EXIST) {
+                    return rejectCompaction(data, authResult);
+                }
                 resp.setErrorCode(authResult.code());
                 return ControllerResult.of(Collections.emptyList(), resp);
             }
@@ -1166,8 +1175,7 @@ public class StreamControlManager {
             if (!destroyResult.response()) {
                 log.error("[CommitStreamObject]: failed to mark destroy compacted objects. compactedObjects={}, req={}",
                     sourceObjectIds, data);
-                resp.setErrorCode(Errors.COMPACTED_OBJECTS_NOT_FOUND.code());
-                return ControllerResult.of(Collections.emptyList(), resp);
+                return rejectCompaction(data, Errors.COMPACTED_OBJECTS_NOT_FOUND);
             }
             records.addAll(destroyResult.records());
         }
@@ -1190,6 +1198,26 @@ public class StreamControlManager {
         log.info("[CommitStreamObject]: successfully commit stream object. streamObjectId={}, streamId={}, streamEpoch={}, nodeId={}, nodeEpoch={}, compactedObjects={}",
             streamObjectId, streamId, streamEpoch, nodeId, nodeEpoch, sourceObjectIds);
         return ControllerResult.atomicOf(records, resp);
+    }
+
+    private ControllerResult<CommitStreamObjectResponseData> rejectCompaction(CommitStreamObjectRequestData data, Errors error) {
+        CommitStreamObjectResponseData response = new CommitStreamObjectResponseData().setErrorCode(error.code());
+        long objectId = data.objectId();
+        // A cancelled merge submits only its reserved ID for shallow deletion. It may arrive
+        // after the stream has changed hands. Do not replay any stream or source mutations.
+        if (objectId == NOOP_OBJECT_ID && data.startOffset() == NOOP_OFFSET && data.endOffset() == NOOP_OFFSET
+            && data.sourceObjectIds().size() == 1 && data.operations().equals(List.of(CompactOperations.DELETE.value()))) {
+            objectId = data.sourceObjectIds().get(0);
+        } else if (objectId == NOOP_OBJECT_ID || data.sourceObjectIds().isEmpty() || data.sourceObjectIds().contains(objectId)) {
+            return ControllerResult.of(Collections.emptyList(), response);
+        }
+        // A retry can be fenced after the original commit succeeded. Only the controller
+        // can distinguish that case from an abandoned upload.
+        S3Object output = s3ObjectControlManager.getObject(objectId);
+        if (output != null && output.getS3ObjectState() == S3ObjectState.PREPARED) {
+            return ControllerResult.atomicOf(s3ObjectControlManager.markDestroyObjects(List.of(objectId)).records(), response);
+        }
+        return ControllerResult.of(Collections.emptyList(), response);
     }
 
     private boolean overlapsArchiveProtectedRange(CommitStreamObjectRequestData data) {

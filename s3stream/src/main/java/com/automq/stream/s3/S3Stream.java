@@ -187,6 +187,13 @@ public class S3Stream implements Stream, StreamMetadataListener {
         return status.isClosed();
     }
 
+    /**
+     * Whether an append failure has fenced this stream, even before close is requested.
+     */
+    public boolean isFenced() {
+        return status.isFenced();
+    }
+
     @Override
     public long streamId() {
         return this.streamId;
