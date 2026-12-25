@@ -18,6 +18,7 @@ package org.apache.kafka.controller.stream;
 
 import org.apache.kafka.metadata.stream.RangeMetadata;
 import org.apache.kafka.metadata.stream.S3StreamObject;
+import org.apache.kafka.metadata.stream.StreamTags;
 import org.apache.kafka.timeline.SnapshotRegistry;
 import org.apache.kafka.timeline.TimelineHashMap;
 import org.apache.kafka.timeline.TimelineInteger;
@@ -51,7 +52,7 @@ public class StreamRuntimeMetadata {
     private final TimelineLong startOffset;
     private final TimelineLong endOffset;
     private final TimelineObject<StreamState> currentState;
-    private Map<String, String> tags;
+    private final TimelineObject<Map<String, String>> tags;
     private final TimelineHashMap<Integer/*rangeIndex*/, RangeMetadata> ranges;
     private final TimelineHashMap<Long/*objectId*/, S3StreamObject> streamObjects;
 
@@ -67,7 +68,7 @@ public class StreamRuntimeMetadata {
         this.endOffset = new TimelineLong(registry);
         this.endOffset.set(startOffset);
         this.currentState = new TimelineObject<StreamState>(registry, currentState);
-        this.tags = tags;
+        this.tags = new TimelineObject<>(registry, tags == null ? Collections.emptyMap() : Map.copyOf(tags));
         this.ranges = new TimelineHashMap<>(registry, 0);
         this.streamObjects = new TimelineHashMap<>(registry, 0);
     }
@@ -122,16 +123,31 @@ public class StreamRuntimeMetadata {
         return currentState.get();
     }
 
+    /** Returns the stream state visible at the specified metadata epoch. */
+    public StreamState currentState(long epoch) {
+        return currentState.get(epoch);
+    }
+
     public void currentState(StreamState state) {
         this.currentState.set(state);
     }
 
     public Map<String, String> tags() {
-        return tags;
+        return tags.get();
+    }
+
+    /** Returns the immutable tags visible at the specified metadata epoch. */
+    public Map<String, String> tags(long epoch) {
+        return tags.get(epoch);
+    }
+
+    /** Returns whether replay has marked this stream for asynchronous deletion. */
+    public boolean isDeletionMarked() {
+        return StreamTags.DeleteMark.isMarked(tags());
     }
 
     public void setTags(Map<String, String> tags) {
-        this.tags = tags;
+        this.tags.set(tags == null ? Collections.emptyMap() : Map.copyOf(tags));
     }
 
     public Map<Integer, RangeMetadata> ranges() {
