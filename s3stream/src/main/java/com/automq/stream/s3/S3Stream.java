@@ -131,6 +131,7 @@ public class S3Stream implements Stream, StreamMetadataListener {
     private long startOffset;
     private CompletableFuture<Void> lastPendingTrim = CompletableFuture.completedFuture(null);
     private CompletableFuture<Void> closeCf;
+    private volatile CompletableFuture<Void> closeDrainCf;
     private StreamMetadataListener.Handle listenerHandle;
 
     private S3Stream(long streamId, long epoch, long startOffset, long nextOffset, Storage storage,
@@ -430,6 +431,18 @@ public class S3Stream implements Stream, StreamMetadataListener {
         try {
             status.markClosed();
 
+            if (closeCf != null) {
+                if (force) {
+                    StreamClientException failure = new StreamClientException(ErrorCode.UNEXPECTED, "FORCE_CLOSE");
+                    pendingAppends.forEach(cf -> cf.completeExceptionally(failure));
+                    CompletableFuture<Void> drain = closeDrainCf;
+                    if (drain != null) {
+                        drain.completeExceptionally(failure);
+                    }
+                }
+                return closeCf;
+            }
+
             // await all pending append/fetch/trim request
             List<CompletableFuture<?>> pendingRequests = new ArrayList<>(pendingAppends);
             // add timeout to prevent the fetch(catch-up read) network throttle to block Stream#close.
@@ -437,28 +450,15 @@ public class S3Stream implements Stream, StreamMetadataListener {
                 pendingRequests.addAll(FutureUtil.timeoutAndSilence(pendingFetches.stream(), 10, TimeUnit.SECONDS));
             }
             pendingRequests.add(FutureUtil.timeoutAndSilence(lastPendingTrim, 10, TimeUnit.SECONDS));
-            if (force) {
-                pendingRequests.forEach(cf -> cf.completeExceptionally(new StreamClientException(ErrorCode.UNEXPECTED, "FORCE_CLOSE")));
-            }
             // Supported repeated call #close.
             // And it supports the following scenario:
             // 1. #close(false): try gracefully close the stream. (await the pending request complete, upload data to object storage and close stream)
             // 2. #close(true): try force close the stream. (complete the pending request with exception, upload data to object storage and close stream)
             // Even #close(false) is called, we still could use #close(true) to force close the stream.
-            if (closeCf != null) {
-                return closeCf;
-            }
-
             CompletableFuture<Void> awaitPendingRequestsCf = CompletableFuture.allOf(pendingRequests.toArray(new CompletableFuture[0]));
             CompletableFuture<Void> closeCf = new CompletableFuture<>();
-
-            awaitPendingRequestsCf.whenComplete((nil, ex) -> {
-                boolean fastClose = streamManager.isFastCloseSupported()
-                    && ex == null
-                    && !status.isFenced()
-                    && confirmOffset.get() == nextOffset.get();
-                propagate(exec(() -> close0(fastClose), logger, "close"), closeCf);
-            });
+            this.closeCf = closeCf;
+            this.closeDrainCf = awaitPendingRequestsCf;
 
             closeCf.whenComplete((nil, ex) -> {
                 if (ex != null) {
@@ -471,7 +471,18 @@ public class S3Stream implements Stream, StreamMetadataListener {
                 NetworkStats.getInstance().removeStreamReadBytesStats(streamId);
             });
 
-            this.closeCf = closeCf;
+            awaitPendingRequestsCf.whenComplete((nil, ex) -> {
+                closeDrainCf = null;
+                boolean fastClose = streamManager.isFastCloseSupported()
+                    && ex == null
+                    && !status.isFenced()
+                    && confirmOffset.get() == nextOffset.get();
+                propagate(exec(() -> close0(fastClose), logger, "close"), closeCf);
+            });
+
+            if (force) {
+                pendingRequests.forEach(cf -> cf.completeExceptionally(new StreamClientException(ErrorCode.UNEXPECTED, "FORCE_CLOSE")));
+            }
             return closeCf;
         } finally {
             writeLock.unlock();
