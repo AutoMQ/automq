@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1280" height="300" viewBox="0 0 1280 300" role="img" aria-labelledby="title desc">
+  <title id="title">AutoMQ — Diskless Kafka® on S3</title>
+  <desc id="desc">Scale brokers without moving partition data.</desc>
+  <defs>
+    <linearGradient id="night" x1="0" y1="0" x2="1" y2=".45">
+      <stop stop-color="#060f28"/><stop offset=".54" stop-color="#0d1d4b"/><stop offset="1" stop-color="#103280"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#306eff" stop-opacity=".85"/><stop offset="1" stop-color="#1543d9" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="panel" x1="0" y1="1" x2=".86" y2="0">
+      <stop stop-color="#253cd8"/><stop offset=".48" stop-color="#2862ff"/><stop offset="1" stop-color="#60dfff"/>
+    </linearGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#2b6dff"/><stop offset=".49" stop-color="#1238c0"/><stop offset=".51" stop-color="#467cff"/><stop offset="1" stop-color="#76f6ff"/>
+    </linearGradient>
+    <linearGradient id="signal">
+      <stop stop-color="#386dff" stop-opacity="0"/><stop offset=".48" stop-color="#3d70ff"/><stop offset="1" stop-color="#aefaff"/>
+    </linearGradient>
+    <pattern id="grid" width="100" height="50" patternUnits="userSpaceOnUse">
+      <path d="M0 0L100 50M0 50L100 0" stroke="#92c9ff" stroke-opacity=".15" stroke-width=".85"/>
+      <circle cx="50" cy="25" r="1.6" fill="#c3e6ff" opacity=".45"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="white" stop-opacity="0"/><stop offset=".68" stop-color="white"/>
+    </linearGradient>
+    <mask id="mesh"><rect x="560" width="720" height="300" fill="url(#fade)"/></mask>
+    <g id="layer">
+      <path d="M-138 0v10q0 5 8 9L-10 79q10 5 20 0L130 19q8-4 8-9V0" fill="url(#edge)" stroke="#84deff" stroke-width="1.5"/>
+      <path d="M-130-7L-10-67q10-5 20 0L130-7q16 7 0 14L10 67q-10 5-20 0L-130 7q-16-7 0-14Z" fill="url(#panel)" stroke="#96ecff" stroke-width="2"/>
+      <path d="M-114 0L0-57L114 0L0 57Z" stroke="#b9edff" stroke-opacity=".46" fill="none"/>
+    </g>
+    <g id="packet" fill="#d0fbff">
+      <path d="M-10 0L0-5L10 0L0 5Z"/><path d="M-10 0v7L0 12V5Z" fill="#3186fb"/><path d="M0 5v7L10 7V0Z" fill="#62ffff"/>
+    </g>
+  </defs>
+
+  <rect width="1280" height="300" rx="18" fill="url(#night)"/>
+  <ellipse cx="1020" cy="158" rx="430" ry="260" fill="url(#glow)"/>
+  <path d="M560 0H1280V300H560Z" fill="url(#grid)" mask="url(#mesh)"/>
+  <g fill="none" stroke="url(#signal)" stroke-width="2">
+    <path d="M575 4L850 141L930 101M650-8L850 92L1050-8M570 300L850 160L940 205"/>
+    <path d="M650 310L850 210L1040 305M880-10L1020 60L1160-10M1070 135L1300 20"/>
+    <path d="M1130 180L1290 260M1110 150L1290 60M1060 205L1270 310M1160 120L1300 190"/>
+  </g>
+  <use xlink:href="#packet" x="785" y="108"/>
+  <use xlink:href="#packet" x="850" y="92"/>
+  <use xlink:href="#packet" x="795" y="187"/>
+  <use xlink:href="#packet" x="1210" y="65"/>
+  <use xlink:href="#packet" x="1230" y="230"/>
+  <use xlink:href="#packet" x="950" y="260"/>
+  <g transform="translate(1020 150)">
+    <use xlink:href="#layer" y="45" opacity=".82"/>
+    <use xlink:href="#layer" y="-4" opacity=".94"/>
+    <use xlink:href="#layer" y="-53"/>
+    <g transform="matrix(1 .5 -1 .5 0 -53)" fill="#fff">
+      <rect x="-42" y="-12" width="17" height="46" rx="3"/>
+      <rect x="-14" y="-36" width="17" height="70" rx="3"/>
+      <rect x="14" y="-23" width="17" height="57" rx="3"/>
+    </g>
+  </g>
+
+  <!-- AutoMQ wordmark from www.automq.com/icons/automq-heng-white.svg -->
+  <g transform="translate(58 48)" fill="none">
+    <path fill-rule="evenodd" clip-rule="evenodd" d="M98.6531 9.74V12.98V17.72H85.7874V12.98C85.7874 12.1 86.1065 11.34 86.7448 10.7C87.3831 10.06 88.1411 9.74 89.0188 9.74H95.4217H98.6531ZM82.0773 9.02C81.3592 10.22 81.0002 11.54 81.0002 12.98V35H85.7874V22.64H98.6531V35H103.5V12.98V5H95.4217H89.0188C87.5826 5 86.2462 5.36 85.0095 6.08C83.7728 6.8 82.7954 7.78 82.0773 9.02ZM133.466 33.92C134.708 34.64 136.051 35 137.493 35H142V30.2H137.553C136.672 30.2 135.91 29.9 135.269 29.3C134.668 28.66 134.348 27.9 134.308 27.02V17H140.378V12.26H134.308V5H129.5V27.02C129.5 28.46 129.861 29.8 130.582 31.04C131.303 32.24 132.265 33.2 133.466 33.92ZM157.691 18.2143C157.086 17.5794 156.34 17.2619 155.452 17.2619H152.548C151.66 17.2619 150.894 17.5794 150.249 18.2143C149.643 18.8492 149.341 19.6032 149.341 20.4762V27.0833C149.341 27.9563 149.643 28.7103 150.249 29.3452C150.894 29.9405 151.66 30.2381 152.548 30.2381H155.452C156.34 30.2381 157.086 29.9405 157.691 29.3452C158.337 28.7103 158.68 27.9563 158.72 27.0833L158.659 20.4762C158.659 19.5635 158.337 18.8095 157.691 18.2143ZM145.589 31.0714C144.863 29.8413 144.5 28.5119 144.5 27.0833V20.4762C144.5 19.0476 144.863 17.7183 145.589 16.4881C146.315 15.2579 147.284 14.2857 148.494 13.5714C149.744 12.8571 151.096 12.5 152.548 12.5H155.452C156.905 12.5 158.236 12.8571 159.446 13.5714C160.697 14.2857 161.685 15.2579 162.411 16.4881C163.137 17.7183 163.5 19.0476 163.5 20.4762V27.0833C163.5 28.5119 163.137 29.8413 162.411 31.0714C161.725 32.2619 160.757 33.2143 159.507 33.9286C158.296 34.6429 156.965 35 155.513 35H152.608C151.156 35 149.805 34.6429 148.554 33.9286C147.304 33.2143 146.315 32.2619 145.589 31.0714ZM125.94 12.5L126 35H115.108C113.656 35 112.305 34.6627 111.054 33.9881C109.804 33.2738 108.815 32.3214 108.089 31.131C107.363 29.9008 107 28.5714 107 27.1429V12.5H111.841V27.1429C111.841 28.0159 112.143 28.7698 112.749 29.4048C113.394 30 114.16 30.2976 115.048 30.2976H121.159V12.5H125.94ZM213.943 9.86C214.818 9.86 215.574 10.18 216.211 10.82C216.848 11.42 217.166 12.16 217.166 13.04V26.96C217.206 27.84 216.907 28.6 216.271 29.24C215.634 29.88 214.878 30.2 214.003 30.2H207.497C206.622 30.2 205.866 29.88 205.23 29.24C204.633 28.6 204.314 27.84 204.275 26.96L204.334 13.04C204.334 12.16 204.633 11.42 205.23 10.82C205.866 10.18 206.622 9.86 207.497 9.86H213.943ZM199.5 26.96C199.5 28.4 199.858 29.74 200.574 30.98C201.291 32.22 202.265 33.2 203.499 33.92C204.732 34.64 206.065 35 207.497 35H213.943C215.375 35 216.708 34.64 217.942 33.92C218.358 33.677 218.745 33.4043 219.102 33.1021L221 35H226L221.244 30.2439C221.708 29.2141 221.94 28.1194 221.94 26.96L222 13.04C222 11.6 221.622 10.26 220.866 9.02C220.15 7.78 219.175 6.8 217.942 6.08C216.748 5.36 215.435 5 214.003 5H207.497C206.065 5 204.732 5.36 203.499 6.08C202.265 6.8 201.291 7.78 200.574 9.02C199.858 10.26 199.5 11.6 199.5 13.04V26.96ZM196 5H175.036C173.586 5 172.256 5.36 171.048 6.08C169.799 6.8 168.813 7.78 168.088 9.02C167.363 10.22 167 11.54 167 12.98L167.061 35H171.894L171.833 12.98C171.874 12.1 172.216 11.36 172.861 10.76C173.465 10.12 174.21 9.8 175.096 9.8H179.083V35H183.917V9.8H191.167V35H196V5Z" fill="white"/>
+    <path fill-rule="evenodd" clip-rule="evenodd" d="M55.359 20H47.8487C47.1248 20 46.4567 20.3861 46.0988 21.0112L35.8073 38.9888C35.4495 39.6139 34.7814 40 34.0575 40H27.1762C26.0644 40 25.1632 39.1046 25.1632 38L25.1631 23.0865L25.1632 23.075C25.1632 21.6943 24.0366 20.575 22.6468 20.575C21.7489 20.575 20.9608 21.0423 20.5155 21.7454L10.6443 38.9888C10.2865 39.6139 9.61835 40 8.8945 40H0.00015346V35.25L19.5522 1.01304C19.9098 0.386902 20.5785 0 21.3031 0H28.183C29.2947 0 30.196 0.895431 30.196 2V20H32.793C33.5202 20 34.1909 19.6103 34.5475 18.9805L44.7165 1.01948C45.0731 0.389723 45.7438 0 46.4711 0H53.346C54.4577 0 55.359 0.895431 55.359 2V20ZM55.359 20L58.5044 26.7188L60.8124 31.6487C61.0907 32.2431 61.058 32.9353 60.7251 33.5013L57.4851 39.0092C57.1241 39.6228 56.4625 40 55.7471 40H43.8174L55.359 20Z" fill="url(#paint0_linear_484_4)"/>
+    <path fill-rule="evenodd" clip-rule="evenodd" d="M55.359 20H47.8487C47.1248 20 46.4567 20.3861 46.0988 21.0112L35.8073 38.9888C35.4495 39.6139 34.7814 40 34.0575 40H27.1762C26.0644 40 25.1632 39.1046 25.1632 38L25.1631 23.0865L25.1632 23.075C25.1632 21.6943 24.0366 20.575 22.6468 20.575C21.7489 20.575 20.9608 21.0423 20.5155 21.7454L10.6443 38.9888C10.2865 39.6139 9.61835 40 8.8945 40H0.00015346V35.25L19.5522 1.01304C19.9098 0.386902 20.5785 0 21.3031 0H28.183C29.2947 0 30.196 0.895431 30.196 2V20H32.793C33.5202 20 34.1909 19.6103 34.5475 18.9805L44.7165 1.01948C45.0731 0.389723 45.7438 0 46.4711 0H53.346C54.4577 0 55.359 0.895431 55.359 2V20ZM55.359 20L58.5044 26.7188L60.8124 31.6487C61.0907 32.2431 61.058 32.9353 60.7251 33.5013L57.4851 39.0092C57.1241 39.6228 56.4625 40 55.7471 40H43.8174L55.359 20Z" fill="url(#paint1_linear_484_4)"/>
+    <defs>
+    <linearGradient id="paint0_linear_484_4" x1="24.2502" y1="-4" x2="38.2261" y2="47.7887" gradientUnits="userSpaceOnUse">
+    <stop stop-color="#3700D4"/>
+    <stop offset="1" stop-color="#C482F1"/>
+    </linearGradient>
+    <linearGradient id="paint1_linear_484_4" x1="10.5002" y1="-4.5" x2="55.0001" y2="36" gradientUnits="userSpaceOnUse">
+    <stop stop-color="#122796"/>
+    <stop offset="1" stop-color="#3C73FF"/>
+    </linearGradient>
+    </defs>
+  </g>
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif">
+    <text x="54" y="180" fill="white" font-weight="700" font-size="70" letter-spacing="-2.7">Diskless Kafka<tspan dy="-29" font-size="28">®</tspan><tspan dy="29" fill="#7bddff"> on S3</tspan></text>
+    <text x="58" y="241" fill="#d7e7ff" font-size="30" letter-spacing="-.3">Scale brokers without moving partition data.</text>
+  </g>
+</svg>

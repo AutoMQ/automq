@@ -24,24 +24,33 @@
 
 <div align="center">
 
-<img width="100%" alt="automq-solgan" src="https://github.com/user-attachments/assets/f8b65049-231f-4df2-aa10-b20745ae558c" />
+<img width="100%" alt="AutoMQ — Diskless Kafka® on S3. Scale brokers without moving partition data." src="docs/images/automq-banner.svg" />
 
-<table frame="void" rules="none" cellspacing="0" cellpadding="0">
-  <tr>
-    <td align="center" valign="middle" width="20%" height="80"><a href="https://www.automq.com/customers/grab?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Grab" src="https://www.automq.com/customers/grab.svg" height="30" /></a></td>
-    <td align="center" valign="middle" width="20%" height="80"><a href="https://www.automq.com/customers/lguplus?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="LG U+" src="https://www.automq.com/customers/lguplus.png" height="40" /></a></td>
-    <td align="center" valign="middle" width="20%" height="80"><a href="https://www.automq.com/customers/tencent?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Tencent" src="https://www.automq.com/customers/tencent.svg" height="50" /></a></td>
-    <td align="center" valign="middle" width="20%" height="80"><a href="https://www.automq.com/customers/honda?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Honda" src="https://www.automq.com/customers/honda.svg" height="40" /></a></td>
-    <td align="center" valign="middle" width="20%" height="80"><a href="https://www.automq.com/customers/jd?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="JD" src="https://www.automq.com/customers/jd.svg" height="30" /></a></td>
-  </tr>
-  <tr>
-    <td align="center" valign="middle" width="20%" height="80"><a href="https://www.automq.com/customers/bambulab?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Bambu Lab" src="https://github.com/user-attachments/assets/d09ded1b-3696-49ac-b38f-d02f9598b3bb" height="55" /></a></td>
-    <td align="center" valign="middle" width="20%" height="80"><a href="https://www.automq.com/solutions/gaming?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="miHoYo" src="https://www.automq.com/customers/mihoyo.svg" height="40" /></a></td>
-    <td align="center" valign="middle" width="20%" height="80"><a href="https://www.automq.com/solutions/gaming?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Hungry Studio" src="https://www.automq.com/gaming/hungry-studio-logo.webp" height="40" /></a></td>
-    <td align="center" valign="middle" width="20%" height="80"><a href="https://www.automq.com/solutions/gaming?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="FunPlus" src="https://www.automq.com/gaming/funplus-logo.webp" height="50" /></a></td>
-    <td align="center" valign="middle" width="20%" height="80"><a href="https://www.automq.com/customers/aviagames?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Avia Games" src="https://www.automq.com/customers/aviagames.svg" height="40" /></a></td>
-  </tr>
-</table>
+<p>
+  <a href="https://www.automq.com/customers?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Adobe" src="docs/images/customers/adobe.png" width="18%" /></a>
+  <a href="https://www.automq.com/customers?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Booking.com" src="docs/images/customers/booking.png" width="18%" /></a>
+  <a href="https://www.automq.com/customers/honda?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Honda" src="docs/images/customers/honda.png" width="18%" /></a>
+  <a href="https://www.automq.com/customers/grab?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Grab" src="docs/images/customers/grab.png" width="18%" /></a>
+  <a href="https://www.automq.com/customers?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Trip.com" src="docs/images/customers/tripcom.png" width="18%" /></a>
+  <br />
+  <a href="https://www.automq.com/customers/tencent?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Tencent" src="docs/images/customers/tencent.png" width="18%" /></a>
+  <a href="https://www.automq.com/customers?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="HubSpot" src="docs/images/customers/hubspot.png" width="18%" /></a>
+  <a href="https://www.automq.com/customers?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Workday" src="docs/images/customers/workday.png" width="18%" /></a>
+  <a href="https://www.automq.com/customers/jd?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="JD" src="docs/images/customers/jd.png" width="18%" /></a>
+  <a href="https://www.automq.com/customers/lguplus?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="LG U+" src="docs/images/customers/lguplus.png" width="18%" /></a>
+  <br />
+  <a href="https://www.automq.com/customers/bambulab?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Bambu Lab" src="docs/images/customers/bambulab.png" width="18%" /></a>
+  <a href="https://www.automq.com/blog/laravel-mimir-automq-observability-aws?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Laravel" src="docs/images/customers/laravel.png" width="18%" /></a>
+  <a href="https://www.automq.com/customers?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="XPENG" src="docs/images/customers/xpeng.png" width="18%" /></a>
+  <a href="https://www.automq.com/customers/geely?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Geely" src="docs/images/customers/geely.png" width="18%" /></a>
+  <a href="https://www.automq.com/customers/tencent-music?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Tencent Music" src="docs/images/customers/tencent-music.png" width="18%" /></a>
+  <br />
+  <a href="https://www.automq.com/solutions/gaming?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="miHoYo" src="docs/images/customers/mihoyo.png" width="18%" /></a>
+  <a href="https://www.automq.com/solutions/gaming?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="FunPlus" src="docs/images/customers/funplus.png" width="18%" /></a>
+  <a href="https://www.automq.com/solutions/gaming?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Hungry Studio" src="docs/images/customers/hungry-studio.png" width="18%" /></a>
+  <a href="https://www.automq.com/customers/aviagames?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="Avia Games" src="docs/images/customers/aviagames.png" width="18%" /></a>
+  <a href="https://www.automq.com/customers/iqiyi?utm_source=github&utm_medium=readme&utm_campaign=customer-cases" target="_blank"><img alt="iQIYI" src="docs/images/customers/iqiyi.png" width="18%" /></a>
+</p>
 </div>
 
 
