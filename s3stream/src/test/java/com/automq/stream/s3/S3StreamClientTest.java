@@ -302,6 +302,34 @@ public class S3StreamClientTest {
     }
 
     /**
+     * Fencing during metadata lookup stops the running cleanup, skips Archive and prevents rescheduling.
+     */
+    @Test
+    void testFenceDuringCompaction() {
+        config.version(() -> Version.V2);
+        S3Stream underlying = mock(S3Stream.class);
+        when(underlying.startOffset()).thenReturn(50L);
+        when(streamManager.getStreamArchive(0L, 0L))
+            .thenReturn(CompletableFuture.completedFuture(StreamArchiveState.builder().build()));
+        when(objectManager.getStreamObjects(anyLong(), anyLong(), anyLong(), anyInt())).thenAnswer(invocation -> {
+            when(underlying.isFenced()).thenReturn(true);
+            return CompletableFuture.completedFuture(List.of(cleanupObject(1, 0, 50)));
+        });
+        S3StreamClient.StreamWrapper.Compaction compaction = client.new StreamWrapper(underlying).compaction;
+        S3StreamClient.CompactionHint hint = new S3StreamClient.CompactionHint(0);
+        long now = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(2);
+
+        compaction.compact(hint, now);
+        compactionTasks.remove().run();
+        compaction.compact(hint, now);
+
+        verify(objectManager).getStreamObjects(anyLong(), anyLong(), anyLong(), anyInt());
+        verify(objectManager, never()).compactStreamObject(any());
+        verify(streamManager).getStreamArchive(0L, 0L);
+        assertTrue(compactionTasks.isEmpty());
+    }
+
+    /**
      * Given submission rejection or an unexpected worker exception, a later scan can retry the stream.
      */
     @Test

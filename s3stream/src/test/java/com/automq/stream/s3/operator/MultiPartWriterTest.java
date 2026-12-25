@@ -54,6 +54,7 @@ import software.amazon.awssdk.core.async.AsyncRequestBody;
 import software.amazon.awssdk.core.async.AsyncResponseTransformer;
 import software.amazon.awssdk.core.async.ResponsePublisher;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CopyPartResult;
@@ -342,6 +343,74 @@ class MultiPartWriterTest {
             .map(part -> (long) part.readableBytes())
             .collect(Collectors.toList()));
         verify(readStorage, never()).uploadPartCopy(any(), any(), any(), anyLong(), anyLong(), any(), anyInt());
+    }
+
+    /**
+     * Cancellation while S3 is still allocating an upload must abort that upload once its ID arrives.
+     */
+    @Test
+    void testReleaseBeforeUploadIdArrives() {
+        CompletableFuture<CreateMultipartUploadResponse> create = new CompletableFuture<>();
+        when(s3.createMultipartUpload(any(CreateMultipartUploadRequest.class))).thenReturn(create);
+        when(s3.abortMultipartUpload(any(AbortMultipartUploadRequest.class))).thenReturn(CompletableFuture.completedFuture(null));
+        writer = new MultiPartWriter(ObjectStorage.WriteOptions.DEFAULT, operator, "target", 100);
+
+        CompletableFuture<Void> released = writer.release();
+        assertFalse(released.isDone());
+        create.complete(CreateMultipartUploadResponse.builder().uploadId("upload").build());
+        released.join();
+
+        verify(s3).abortMultipartUpload(AbortMultipartUploadRequest.builder()
+            .bucket("unit-test-bucket").key("target").uploadId("upload").build());
+        verify(s3, never()).completeMultipartUpload(any(CompleteMultipartUploadRequest.class));
+    }
+
+    /**
+     * If a dispatched part fails during cancellation, abort the session after it finishes and preserve the failure.
+     */
+    @Test
+    void testReleaseWaitsForFailedPartBeforeAbort() {
+        ObjectStorage storage = mock(ObjectStorage.class);
+        CompletableFuture<ObjectStorage.ObjectStorageCompletedPart> copy = new CompletableFuture<>();
+        when(storage.createMultipartUpload(any(), anyString())).thenReturn(CompletableFuture.completedFuture("upload"));
+        when(storage.uploadPartCopy(any(), anyString(), eq("target"), anyLong(), anyLong(), eq("upload"), eq(1)))
+            .thenReturn(copy);
+        when(storage.abortMultipartUpload(any(), eq("target"), eq("upload"))).thenReturn(CompletableFuture.completedFuture(null));
+        writer = new MultiPartWriter(new ObjectStorage.WriteOptions(), storage, "target", 100);
+        writer.copyWrite0(new S3ObjectMetadata(1, ObjectAttributes.DEFAULT.attributes()), 0, 100);
+
+        CompletableFuture<Void> released = writer.release();
+        verify(storage, never()).abortMultipartUpload(any(), anyString(), anyString());
+        IllegalStateException failure = new IllegalStateException("copy failed");
+        copy.completeExceptionally(failure);
+
+        assertEquals(failure, assertThrows(CompletionException.class, released::join).getCause());
+        verify(storage).abortMultipartUpload(any(), eq("target"), eq("upload"));
+    }
+
+    /**
+     * When compaction stops during a buffered range copy, release must let the pending read finish
+     * before freeing its destination, without starting an upload.
+     */
+    @Test
+    void testReleaseDuringPendingCopy() {
+        ObjectStorage storage = mock(ObjectStorage.class);
+        when(storage.createMultipartUpload(any(), anyString())).thenReturn(CompletableFuture.completedFuture("upload"));
+        when(storage.abortMultipartUpload(any(), eq("copy"), eq("upload"))).thenReturn(CompletableFuture.completedFuture(null));
+        CompletableFuture<ByteBuf> read = new CompletableFuture<>();
+        when(storage.rangeRead(any(), anyString(), anyLong(), anyLong())).thenReturn(read);
+        writer = new MultiPartWriter(new ObjectStorage.WriteOptions(), storage, "copy", 100);
+        writer.copyWrite(new S3ObjectMetadata(1, ObjectAttributes.DEFAULT.attributes()), 0, 10);
+
+        CompletableFuture<Void> released = writer.release();
+        assertFalse(released.isDone());
+        ByteBuf data = Unpooled.buffer(10).writeZero(10);
+        read.complete(data);
+        released.join();
+
+        assertEquals(0, data.refCnt());
+        verify(storage).abortMultipartUpload(any(), eq("copy"), eq("upload"));
+        verify(storage, never()).uploadPart(any(), anyString(), anyString(), anyInt(), any());
     }
 
     /**
