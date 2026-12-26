@@ -19,19 +19,28 @@
 package kafka.automq.table.process.convert;
 
 import kafka.automq.table.binder.RecordBinder;
+import kafka.automq.table.deserializer.SchemaResolutionResolver;
+import kafka.automq.table.deserializer.proto.CustomKafkaProtobufDeserializer;
 import kafka.automq.table.deserializer.proto.CustomProtobufSchema;
 import kafka.automq.table.deserializer.proto.ProtobufSchemaProvider;
 import kafka.automq.table.deserializer.proto.parse.ProtobufSchemaParser;
 import kafka.automq.table.deserializer.proto.parse.converter.ProtoConstants;
 import kafka.automq.table.deserializer.proto.schema.DynamicSchema;
 import kafka.automq.table.process.ConversionResult;
+import kafka.automq.table.process.DefaultRecordProcessor;
+import kafka.automq.table.process.ProcessingResult;
+import kafka.automq.table.process.RecordAssembler;
 
+import org.apache.kafka.common.compress.Compression;
+import org.apache.kafka.common.record.MemoryRecords;
+import org.apache.kafka.common.record.SimpleRecord;
 import org.apache.kafka.common.utils.ByteUtils;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Descriptors;
 import com.google.protobuf.DynamicMessage;
+import com.google.protobuf.Message;
 import com.google.protobuf.Timestamp;
 import com.squareup.wire.schema.internal.parser.ProtoFileElement;
 import com.squareup.wire.schema.internal.parser.ProtoParser;
@@ -62,8 +71,10 @@ import io.confluent.kafka.schemaregistry.client.MockSchemaRegistryClient;
 
 import static kafka.automq.table.binder.AvroRecordBinderTypeTest.createTableWriter;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @Tag("S3Unit")
 public class ProtobufRegistryConverterTest {
@@ -139,6 +150,26 @@ public class ProtobufRegistryConverterTest {
         }
         """;
 
+    private static final String MULTI_MESSAGE_PROTO = """
+        syntax = \"proto3\";
+
+        package kafka.automq.table.process.proto;
+
+        message Order {
+            message Item {
+                string sku = 1;
+                int32 quantity = 2;
+            }
+            string order_id = 1;
+            int64 amount = 2;
+        }
+
+        message Customer {
+            string customer_id = 1;
+            string email = 2;
+        }
+        """;
+
     private void testSendRecord(org.apache.iceberg.Schema schema, org.apache.iceberg.data.Record record) {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test", ImmutableMap.of());
@@ -181,9 +212,9 @@ public class ProtobufRegistryConverterTest {
         ProtobufRegistryConverter converter = new ProtobufRegistryConverter(registryClient, "http://mock:8081", false);
 
         ConversionResult result = converter.convert(topic, payload.asReadOnlyBuffer());
-        ConversionResult cachedResult = converter.convert(topic, buildConfluentPayload(schemaId, message.toByteArray(), 1));
+        ConversionResult cachedResult = converter.convert(topic, buildConfluentPayload(schemaId, message.toByteArray(), 3));
         assertSame(result.getSchema(), cachedResult.getSchema(), "Schema cache should return the same Avro schema instance");
-        assertEquals(String.valueOf(schemaId), result.getSchemaIdentity());
+        assertEquals(schemaId + ":" + descriptor.getFullName(), result.getSchemaIdentity());
 
         GenericRecord record = (GenericRecord) result.getValue();
         assertPrimitiveFields(record);
@@ -319,6 +350,209 @@ public class ProtobufRegistryConverterTest {
 
         org.apache.iceberg.Schema icebergSchema = AvroSchemaUtil.toIceberg(record.getSchema());
         assertEquals(Type.TypeID.MAP, icebergSchema.findField("attributes").type().typeId());
+    }
+
+    @Test
+    void testConvertMultipleMessagesAndNestedUnderSameSchemaId() throws Exception {
+        String topic = "pb-multi-message";
+        String subject = topic + "-value";
+
+        MockSchemaRegistryClient registryClient = new MockSchemaRegistryClient(List.of(new ProtobufSchemaProvider()));
+        CustomProtobufSchema schema = new CustomProtobufSchema(
+            "MultiMessage",
+            -1,
+            null,
+            null,
+            MULTI_MESSAGE_PROTO,
+            List.of(),
+            Map.of()
+        );
+        int schemaId = registryClient.register(subject, schema);
+
+        ProtoFileElement fileElement = ProtoParser.Companion.parse(ProtoConstants.DEFAULT_LOCATION, MULTI_MESSAGE_PROTO);
+        DynamicSchema dynamicSchema = ProtobufSchemaParser.toDynamicSchema("MultiMessage", fileElement, Collections.emptyMap());
+        Descriptors.Descriptor orderDescriptor = dynamicSchema.getMessageDescriptor("Order");
+        Descriptors.Descriptor itemDescriptor = orderDescriptor.findNestedTypeByName("Item");
+        Descriptors.Descriptor customerDescriptor = dynamicSchema.getMessageDescriptor("Customer");
+
+        DynamicMessage orderMsg = DynamicMessage.newBuilder(orderDescriptor)
+            .setField(orderDescriptor.findFieldByName("order_id"), "ord-1")
+            .setField(orderDescriptor.findFieldByName("amount"), 42L)
+            .build();
+        DynamicMessage itemMsg = DynamicMessage.newBuilder(itemDescriptor)
+            .setField(itemDescriptor.findFieldByName("sku"), "sku-99")
+            .setField(itemDescriptor.findFieldByName("quantity"), 3)
+            .build();
+        DynamicMessage customerMsg = DynamicMessage.newBuilder(customerDescriptor)
+            .setField(customerDescriptor.findFieldByName("customer_id"), "cust-7")
+            .setField(customerDescriptor.findFieldByName("email"), "a@example.com")
+            .build();
+
+        ProtobufRegistryConverter converter = new ProtobufRegistryConverter(registryClient, "http://mock:8081", false);
+
+        // Compact default index (size=0) and explicit [0] resolve to the same Order type and share cache
+        ConversionResult orderCompact = converter.convert(topic, buildConfluentPayload(schemaId, orderMsg.toByteArray()));
+        ConversionResult orderExplicit = converter.convert(topic, buildConfluentPayload(schemaId, orderMsg.toByteArray(), 0));
+        assertSame(orderCompact.getSchema(), orderExplicit.getSchema());
+        assertEquals(schemaId + ":" + orderDescriptor.getFullName(), orderCompact.getSchemaIdentity());
+        assertEquals(orderCompact.getSchemaIdentity(), orderExplicit.getSchemaIdentity());
+        GenericRecord orderRecord = (GenericRecord) orderCompact.getValue();
+        assertEquals("ord-1", orderRecord.get("order_id").toString());
+        assertEquals(42L, orderRecord.get("amount"));
+
+        // Nested message [0, 0] under the same schemaId
+        ConversionResult itemResult = converter.convert(topic, buildConfluentPayload(schemaId, itemMsg.toByteArray(), 0, 0));
+        assertNotEquals(orderCompact.getSchema(), itemResult.getSchema());
+        assertEquals(schemaId + ":" + itemDescriptor.getFullName(), itemResult.getSchemaIdentity());
+        GenericRecord itemRecord = (GenericRecord) itemResult.getValue();
+        assertEquals("sku-99", itemRecord.get("sku").toString());
+        assertEquals(3, itemRecord.get("quantity"));
+
+        // Second top-level message [1] under the same schemaId
+        ConversionResult customerResult = converter.convert(topic, buildConfluentPayload(schemaId, customerMsg.toByteArray(), 1));
+        assertNotEquals(orderCompact.getSchema(), customerResult.getSchema());
+        assertNotEquals(itemResult.getSchema(), customerResult.getSchema());
+        assertEquals(schemaId + ":" + customerDescriptor.getFullName(), customerResult.getSchemaIdentity());
+        GenericRecord customerRecord = (GenericRecord) customerResult.getValue();
+        assertEquals("cust-7", customerRecord.get("customer_id").toString());
+        assertEquals("a@example.com", customerRecord.get("email").toString());
+
+        // Cache hit for the same second top-level message
+        ConversionResult customerCached = converter.convert(topic, buildConfluentPayload(schemaId, customerMsg.toByteArray(), 1));
+        assertSame(customerResult.getSchema(), customerCached.getSchema());
+    }
+
+    @Test
+    void testDeserializerCachesByMessageTypeName() throws Exception {
+        String topic = "pb-type-name";
+        String subject = topic + "-value";
+
+        MockSchemaRegistryClient registryClient = new MockSchemaRegistryClient(List.of(new ProtobufSchemaProvider()));
+        CustomProtobufSchema schema = new CustomProtobufSchema(
+            "MultiMessage",
+            -1,
+            null,
+            null,
+            MULTI_MESSAGE_PROTO,
+            List.of(),
+            Map.of()
+        );
+        int schemaId = registryClient.register(subject, schema);
+
+        ProtoFileElement fileElement = ProtoParser.Companion.parse(ProtoConstants.DEFAULT_LOCATION, MULTI_MESSAGE_PROTO);
+        DynamicSchema dynamicSchema = ProtobufSchemaParser.toDynamicSchema("MultiMessage", fileElement, Collections.emptyMap());
+        Descriptors.Descriptor orderDescriptor = dynamicSchema.getMessageDescriptor("Order");
+        Descriptors.Descriptor customerDescriptor = dynamicSchema.getMessageDescriptor("Customer");
+
+        DynamicMessage orderMsg = DynamicMessage.newBuilder(orderDescriptor)
+            .setField(orderDescriptor.findFieldByName("order_id"), "ord-10")
+            .setField(orderDescriptor.findFieldByName("amount"), 100L)
+            .build();
+        DynamicMessage customerMsg = DynamicMessage.newBuilder(customerDescriptor)
+            .setField(customerDescriptor.findFieldByName("customer_id"), "cust-20")
+            .setField(customerDescriptor.findFieldByName("email"), "b@example.com")
+            .build();
+
+        // Resolver encodes type selector in first byte: 0 -> Order, 1 -> Customer, using messageTypeName with null indexes
+        SchemaResolutionResolver resolver = new SchemaResolutionResolver() {
+            @Override
+            public SchemaResolution resolve(String t, ByteBuffer payload) {
+                byte selector = payload.get();
+                String typeName = selector == 0 ? "Order" : "Customer";
+                return new SchemaResolution(schemaId, subject, typeName, payload.slice());
+            }
+
+            @Override
+            public int getSchemaId(String t, ByteBuffer payload) {
+                return schemaId;
+            }
+        };
+
+        try (CustomKafkaProtobufDeserializer<Message> deserializer = new CustomKafkaProtobufDeserializer<>(registryClient, resolver)) {
+            deserializer.configure(Map.of("schema.registry.url", "http://mock:8081"), false);
+
+            byte[] orderBytes = prependByte((byte) 0, orderMsg.toByteArray());
+            byte[] customerBytes = prependByte((byte) 1, customerMsg.toByteArray());
+
+            Message parsedOrder = deserializer.deserialize(topic, orderBytes);
+            Message parsedCustomer = deserializer.deserialize(topic, customerBytes);
+
+            assertEquals(orderDescriptor.getFullName(), parsedOrder.getDescriptorForType().getFullName());
+            assertEquals("ord-10", parsedOrder.getField(parsedOrder.getDescriptorForType().findFieldByName("order_id")));
+            assertEquals(customerDescriptor.getFullName(), parsedCustomer.getDescriptorForType().getFullName());
+            assertEquals("cust-20", parsedCustomer.getField(parsedCustomer.getDescriptorForType().findFieldByName("customer_id")));
+        }
+    }
+
+    @Test
+    void testDefaultRecordProcessorMultipleProtobufMessagesUnderSameSchemaId() throws Exception {
+        String topic = "pb-processor-multi";
+        String subject = topic + "-value";
+
+        MockSchemaRegistryClient registryClient = new MockSchemaRegistryClient(List.of(new ProtobufSchemaProvider()));
+        CustomProtobufSchema schema = new CustomProtobufSchema(
+            "MultiMessage",
+            -1,
+            null,
+            null,
+            MULTI_MESSAGE_PROTO,
+            List.of(),
+            Map.of()
+        );
+        int schemaId = registryClient.register(subject, schema);
+
+        ProtoFileElement fileElement = ProtoParser.Companion.parse(ProtoConstants.DEFAULT_LOCATION, MULTI_MESSAGE_PROTO);
+        DynamicSchema dynamicSchema = ProtobufSchemaParser.toDynamicSchema("MultiMessage", fileElement, Collections.emptyMap());
+        Descriptors.Descriptor orderDescriptor = dynamicSchema.getMessageDescriptor("Order");
+        Descriptors.Descriptor customerDescriptor = dynamicSchema.getMessageDescriptor("Customer");
+
+        DynamicMessage orderMsg = DynamicMessage.newBuilder(orderDescriptor)
+            .setField(orderDescriptor.findFieldByName("order_id"), "ord-5")
+            .setField(orderDescriptor.findFieldByName("amount"), 55L)
+            .build();
+        DynamicMessage customerMsg = DynamicMessage.newBuilder(customerDescriptor)
+            .setField(customerDescriptor.findFieldByName("customer_id"), "cust-8")
+            .setField(customerDescriptor.findFieldByName("email"), "c@example.com")
+            .build();
+
+        ProtobufRegistryConverter valueConverter = new ProtobufRegistryConverter(registryClient, "http://mock:8081", false);
+        DefaultRecordProcessor processor = new DefaultRecordProcessor(topic, RawConverter.INSTANCE, valueConverter);
+
+        org.apache.kafka.common.record.Record orderKafkaRecord = MemoryRecords.withRecords(
+            Compression.NONE,
+            new SimpleRecord("k1".getBytes(StandardCharsets.UTF_8), toBytes(buildConfluentPayload(schemaId, orderMsg.toByteArray(), 0)))
+        ).records().iterator().next();
+        org.apache.kafka.common.record.Record customerKafkaRecord = MemoryRecords.withRecords(
+            Compression.NONE,
+            new SimpleRecord("k2".getBytes(StandardCharsets.UTF_8), toBytes(buildConfluentPayload(schemaId, customerMsg.toByteArray(), 1)))
+        ).records().iterator().next();
+
+        ProcessingResult orderResult = processor.process(0, orderKafkaRecord);
+        ProcessingResult customerResult = processor.process(0, customerKafkaRecord);
+
+        assertTrue(orderResult.isSuccess());
+        assertTrue(customerResult.isSuccess());
+        assertNotEquals(orderResult.getFinalSchemaIdentity(), customerResult.getFinalSchemaIdentity());
+        GenericRecord orderValue = (GenericRecord) orderResult.getFinalRecord().get(RecordAssembler.KAFKA_VALUE_FIELD);
+        GenericRecord customerValue = (GenericRecord) customerResult.getFinalRecord().get(RecordAssembler.KAFKA_VALUE_FIELD);
+        assertEquals("ord-5", orderValue.get("order_id").toString());
+        assertEquals(55L, orderValue.get("amount"));
+        assertEquals("cust-8", customerValue.get("customer_id").toString());
+        assertEquals("c@example.com", customerValue.get("email").toString());
+    }
+
+    private static byte[] prependByte(byte prefix, byte[] payload) {
+        byte[] result = new byte[1 + payload.length];
+        result[0] = prefix;
+        System.arraycopy(payload, 0, result, 1, payload.length);
+        return result;
+    }
+
+    private static byte[] toBytes(ByteBuffer buffer) {
+        ByteBuffer dup = buffer.duplicate();
+        byte[] bytes = new byte[dup.remaining()];
+        dup.get(bytes);
+        return bytes;
     }
 
     private static DynamicMessage buildMapOnlyMessage(Descriptors.Descriptor descriptor) {
