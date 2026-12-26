@@ -72,6 +72,10 @@ public class LRUCache<K, V> {
         return cache.remove(key) != null;
     }
 
+    public synchronized boolean remove(K key, V value) {
+        return cache.remove(key, value);
+    }
+
     public synchronized int size() {
         return cache.size();
     }
