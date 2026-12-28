@@ -568,6 +568,26 @@ class MultiPartWriterTest {
         }
     }
 
+    /** A synchronous write failure can call release before close returns. */
+    @Test
+    void testReentrantReleaseOnCreateFailure() {
+        ObjectStorage storage = mock(ObjectStorage.class);
+        ObjectStorage.WriteOptions options = ObjectStorage.WriteOptions.DEFAULT.copy();
+        IllegalStateException failure = new IllegalStateException("create failed");
+        when(storage.createMultipartUpload(options, "target")).thenReturn(CompletableFuture.failedFuture(failure));
+        writer = new MultiPartWriter(options, storage, "target", 4, 16);
+        ByteBuf data = Unpooled.buffer(8).writeZero(8);
+        try {
+            CompletableFuture<Void> cleanup = writer.write(data).exceptionallyCompose(ex -> writer.release());
+            assertFalse(cleanup.isDone());
+            assertFailedWith(failure, writer.close());
+            assertFailedWith(failure, cleanup);
+            assertEquals(0, data.refCnt());
+        } finally {
+            releaseIfRetained(data);
+        }
+    }
+
     /**
      * A failed upload ID cannot release a part while its range read and the following buffered write are pending.
      */

@@ -99,8 +99,7 @@ public class MultiPartWriter implements Writer {
                 objectPart.write(data.readRetainedSlice(prefixSize));
                 prefixCf = objectPart.getFuture();
             }
-            objectPart.upload();
-            objectPart = null;
+            uploadCurrentPart();
         }
         if (objectPart == null) {
             objectPart = new ObjectPart(writeOptions.throttleStrategy());
@@ -109,9 +108,7 @@ public class MultiPartWriter implements Writer {
 
         objectPart.write(data);
         if (objectPart.size() > maxMergeWriteSize || objectPart.size() == Integer.MAX_VALUE) {
-            objectPart.upload();
-            // finish current part.
-            this.objectPart = null;
+            uploadCurrentPart();
         }
         return CompletableFuture.allOf(prefixCf, objectPart.getFuture());
     }
@@ -156,8 +153,7 @@ public class MultiPartWriter implements Writer {
             long currentEnd = Math.min(nextStart + chunkSize, end);
             objectPart.readAndWrite(sourceObjectMateData, nextStart, currentEnd);
             if (objectPart.size() > minPartSize || objectPart.size() == Integer.MAX_VALUE) {
-                objectPart.upload();
-                objectPart = null;
+                uploadCurrentPart();
             }
             nextStart = currentEnd;
         }
@@ -178,17 +174,22 @@ public class MultiPartWriter implements Writer {
                 if (readAndWriteCopyEnd > start) {
                     objectPart.readAndWrite(sourceObjectMateData, start, readAndWriteCopyEnd);
                 }
-                objectPart.upload();
-                this.objectPart = null;
+                uploadCurrentPart();
                 copyWrite0(sourceObjectMateData, readAndWriteCopyEnd, end);
             } else {
                 objectPart.readAndWrite(sourceObjectMateData, start, end);
                 if (objectPart.size() > minPartSize || objectPart.size() == Integer.MAX_VALUE) {
-                    objectPart.upload();
-                    this.objectPart = null;
+                    uploadCurrentPart();
                 }
             }
         }
+    }
+
+    private void uploadCurrentPart() {
+        // Upload may synchronously invoke a failure callback that calls release().
+        ObjectPart part = this.objectPart;
+        this.objectPart = null;
+        part.upload();
     }
 
     @Override
@@ -199,8 +200,7 @@ public class MultiPartWriter implements Writer {
 
         if (objectPart != null) {
             // force upload the last part which can be smaller than minPartSize.
-            objectPart.upload();
-            objectPart = null;
+            uploadCurrentPart();
         }
 
         S3ObjectMetrics.recordReadyCloseStage(timerUtil.elapsedAs(TimeUnit.NANOSECONDS));
