@@ -208,8 +208,9 @@ public class DefaultReader {
                             relativeStartOffset,
                             -1
                         ).thenApply(buf -> {
+                            List<StreamRecordBatch> batches = null;
                             try {
-                                List<StreamRecordBatch> batches = new ArrayList<>();
+                                batches = new ArrayList<>();
                                 buf = buf.slice();
                                 long nextRecordOffset = finalNextGetOffset;
                                 int lastReadableBytes = buf.readableBytes();
@@ -225,6 +226,11 @@ public class DefaultReader {
                                     lastReadableBytes = buf.readableBytes();
                                 }
                                 return batches;
+                            } catch (Throwable e) {
+                                if (batches != null) {
+                                    batches.forEach(StreamRecordBatch::release);
+                                }
+                                throw e;
                             } finally {
                                 buf.release();
                             }
