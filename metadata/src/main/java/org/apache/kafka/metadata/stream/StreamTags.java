@@ -21,7 +21,20 @@ package org.apache.kafka.metadata.stream;
 
 import org.apache.kafka.common.Uuid;
 
+import java.util.Map;
+
 public class StreamTags {
+
+    /** Controller-owned marker for a stream awaiting batched deletion. */
+    public static class DeleteMark {
+        public static final String KEY = "DELETE_MARK";
+        public static final String VALUE = "1";
+
+        /** Returns true when the persisted marker requests deletion. */
+        public static boolean isMarked(Map<String, String> tags) {
+            return tags != null && VALUE.equals(tags.get(KEY));
+        }
+    }
 
     public static class Topic {
         public static final String KEY = "0";
