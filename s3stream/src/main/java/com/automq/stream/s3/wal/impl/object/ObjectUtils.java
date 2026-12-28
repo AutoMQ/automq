@@ -80,27 +80,35 @@ public class ObjectUtils {
     }
 
     /**
-     * Remove overlap objects.
+     * Remove older-epoch objects that overlap a newer epoch, updating the input list in place.
      *
+     * @param objects objects sorted by epoch and then by start offset
      * @return overlap objects.
      */
     public static List<WALObject> skipOverlapObjects(List<WALObject> objects) {
-        List<WALObject> overlapObjects = new ArrayList<>();
-        WALObject lastObject = null;
-        for (WALObject object : objects) {
-            if (lastObject == null) {
-                lastObject = object;
-                continue;
-            }
-            if (lastObject.epoch() != object.epoch()) {
-                if (lastObject.endOffset() > object.startOffset()) {
-                    // maybe the old epoch node write dirty object after it was fenced.
-                    overlapObjects.add(lastObject);
-                }
-            }
+        List<WALObject> result = new ArrayList<>();
+        List<WALObject> retainedObjects = new ArrayList<>(objects.size());
+        for (WALObject each : objects) {
+            removeOverlappingObjects(retainedObjects, each, result);
+            retainedObjects.add(each);
         }
-        overlapObjects.forEach(objects::remove);
-        return overlapObjects;
+        if (!result.isEmpty()) {
+            objects.clear();
+            objects.addAll(retainedObjects);
+        }
+        return result;
+    }
+
+    private static void removeOverlappingObjects(List<WALObject> retainedObjects, WALObject object,
+        List<WALObject> overlapObjects) {
+        while (!retainedObjects.isEmpty()) {
+            WALObject lastObject = retainedObjects.get(retainedObjects.size() - 1);
+            if (lastObject.epoch() == object.epoch() || lastObject.endOffset() <= object.startOffset()) {
+                return;
+            }
+            // Several uploads from a fenced epoch may finish after the newer epoch starts.
+            overlapObjects.add(retainedObjects.remove(retainedObjects.size() - 1));
+        }
     }
 
     public static String nodePrefix(String clusterId, int nodeId, String type) {
