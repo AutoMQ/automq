@@ -173,6 +173,6 @@ public class FutureUtil {
     }
 
     public static <T> CompletableFuture<T> timeoutAndSilence(CompletableFuture<T> cf, long timeout, TimeUnit timeUnit) {
-        return cf.orTimeout(timeout, timeUnit).exceptionally(ex -> null);
+        return cf.copy().orTimeout(timeout, timeUnit).exceptionally(ex -> null);
     }
 }
