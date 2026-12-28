@@ -126,7 +126,7 @@ public class AsyncLRUCache<K, V extends AsyncMeasurable> {
             synchronized (AsyncLRUCache.this) {
                 if (ex != null) {
                     itemCompleteExceptionally.add(1);
-                    cache.remove(key);
+                    cache.remove(key, value);
                 } else if (!removedSet.contains(value)) {
                     completedSet.add(value);
                     if (totalSize.addAndGet(v) > maxSize) {
