@@ -166,7 +166,7 @@ public class QuorumControllerStreamDeletionTest {
             assertEquals(objects.size(), marked.getStreamObjects().size());
 
             int successor = (leader.nodeId() + 1) % 3;
-            log.get().append(OptionalLong.empty(), new LocalLogManager.LeaderChangeBatch(
+            log.get().append(new LocalLogManager.LeaderChangeBatch(
                 new LeaderAndEpoch(OptionalInt.of(successor), epoch + 1)));
             QuorumController newLeader = env.activeController(true);
             assertEquals(successor, newLeader.nodeId());
