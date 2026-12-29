@@ -320,6 +320,7 @@ public class LocalFileObjectStorage implements ObjectStorage {
                 for (int i = 0; i < 2; i++) {
                     try {
                         fileChannel = FileChannel.open(atomicWritePath, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+                        break;
                     } catch (NoSuchFileException e) {
                         Path parent = atomicWritePath.getParent();
                         if (parent != null) {
