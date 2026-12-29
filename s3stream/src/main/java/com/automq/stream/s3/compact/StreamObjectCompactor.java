@@ -29,6 +29,7 @@ import com.automq.stream.s3.DataBlockIndex;
 import com.automq.stream.s3.ObjectReader;
 import com.automq.stream.s3.ObjectWriter;
 import com.automq.stream.s3.S3ObjectLogger;
+import com.automq.stream.s3.S3Stream;
 import com.automq.stream.s3.S3StreamClient;
 import com.automq.stream.s3.metadata.ObjectUtils;
 import com.automq.stream.s3.metadata.S3ObjectMetadata;
@@ -43,6 +44,7 @@ import com.automq.stream.s3.operator.ObjectStorage;
 import com.automq.stream.s3.operator.ObjectStorage.ObjectPath;
 import com.automq.stream.s3.operator.ObjectStorage.WriteOptions;
 import com.automq.stream.s3.operator.Writer;
+import com.automq.stream.utils.FutureUtil;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -60,6 +62,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiPredicate;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -136,8 +139,15 @@ public class StreamObjectCompactor {
         }
     }
 
+    private boolean shouldStop() {
+        if (stream instanceof S3StreamClient.StreamWrapper wrapper) {
+            return wrapper.isClosed() || wrapper.isFenced();
+        }
+        return stream instanceof S3Stream s3Stream && (s3Stream.isClosed() || s3Stream.isFenced());
+    }
+
     private void handleCompactException(CompactionType compactionType, Throwable e) {
-        if (stream instanceof S3StreamClient.StreamWrapper && ((S3StreamClient.StreamWrapper) stream).isClosed()) {
+        if (shouldStop()) {
             LOGGER.warn("[STREAM_OBJECT_COMPACT_FAIL],[STREAM_CLOSED],{},type={},req={}", stream.streamId(), compactionType, request, e);
         } else {
             LOGGER.error("[STREAM_OBJECT_COMPACT_FAIL],[UNEXPECTED],{},type={},req={}", stream.streamId(), compactionType, request, e);
@@ -187,7 +197,9 @@ public class StreamObjectCompactor {
     }
 
     void compact0(CompactionType compactionType) throws ExecutionException, InterruptedException, TimeoutException {
-        long streamId = stream.streamId();
+        if (shouldStop()) {
+            return;
+        }
         long startOffset = stream.startOffset();
 
         List<S3ObjectMetadata> objects = deduplicateObjectsById(
@@ -209,7 +221,7 @@ public class StreamObjectCompactor {
         // clean up the expired objects
         cleanupExpiredObject(expiredObjects);
 
-        if (CLEANUP.equals(compactionType)) {
+        if (CLEANUP.equals(compactionType) || shouldStop()) {
             return;
         }
 
@@ -223,26 +235,65 @@ public class StreamObjectCompactor {
         }
 
         for (List<S3ObjectMetadata> objectGroup : objectGroups) {
-            if (!checkObjectGroupCouldBeCompact(objectGroup, startOffset, compactionType)) {
-                continue;
+            if (shouldStop()) {
+                return;
             }
-            TimerUtil start = new TimerUtil();
-            long objectId = objectManager.prepareObject(1, TimeUnit.MINUTES.toMillis(60)).get();
+            if (checkObjectGroupCouldBeCompact(objectGroup, startOffset, compactionType)) {
+                compactGroup(objectGroup, startOffset, compactionType);
+            }
+        }
+    }
+
+    private void compactGroup(List<S3ObjectMetadata> objectGroup, long startOffset, CompactionType compactionType)
+        throws ExecutionException, InterruptedException {
+        TimerUtil start = new TimerUtil();
+        long objectId = objectManager.prepareObject(1, TimeUnit.MINUTES.toMillis(60)).get();
+        boolean submitted = false;
+        try {
+            if (shouldStop()) {
+                return;
+            }
             Optional<CompactStreamObjectRequest> requestOpt;
             if (MINOR.equals(compactionType) || MAJOR.equals(compactionType) || MINOR_V1.equals(compactionType)) {
-                requestOpt = new CompactByPhysicalMerge(streamId, stream.streamEpoch(),
-                    startOffset, objectGroup, objectId, dataBlockGroupSizeThreshold, objectStorage).compact();
+                requestOpt = new CompactByPhysicalMerge(stream.streamId(), stream.streamEpoch(),
+                    startOffset, objectGroup, objectId, dataBlockGroupSizeThreshold, objectStorage).compact(this::shouldStop);
             } else {
-                requestOpt = new CompactByCompositeObject(streamId, stream.streamEpoch(), startOffset, objectGroup,
-                    objectId, objectStorage).compact();
+                requestOpt = new CompactByCompositeObject(stream.streamId(), stream.streamEpoch(), startOffset, objectGroup,
+                    objectId, objectStorage).compact(this::shouldStop);
             }
-            if (requestOpt.isEmpty()) {
-                continue;
+            if (requestOpt.isEmpty() || shouldStop()) {
+                return;
             }
+            // A lost response can hide a successful commit. Once submitted, only the controller
+            // can decide whether this output is still safe to discard.
             request = requestOpt.get();
+            submitted = true;
             objectManager.compactStreamObject(request).get();
             s3ObjectLogger.info("Compact stream finished, {} {} cost {}ms", compactionType, request, start.elapsedAs(TimeUnit.MILLISECONDS));
+        } finally {
+            if (!submitted) {
+                discardPreparedObject(objectId);
+            }
         }
+    }
+
+    private void discardPreparedObject(long objectId) {
+        // Reuse the cleanup-only request. A shallow delete preserves every source of a composite object.
+        CompactStreamObjectRequest cleanup = new CompactStreamObjectRequest(NOOP_OBJECT_ID, 0, stream.streamId(),
+            stream.streamEpoch(), NOOP_OFFSET, NOOP_OFFSET, List.of(objectId), List.of(CompactOperations.DELETE),
+            ObjectAttributes.DEFAULT.attributes());
+        FutureUtil.exec(() -> objectManager.compactStreamObject(cleanup), LOGGER, "discard prepared object")
+            .exceptionally(ex -> {
+                LOGGER.warn("Could not confirm cleanup of prepared object {}, leaving prepare TTL as fallback", objectId, ex);
+                return null;
+            });
+    }
+
+    private static void releaseWriter(Writer writer, long objectId) {
+        writer.release().exceptionally(ex -> {
+            LOGGER.warn("Failed to release unfinished upload for object {}", objectId, ex);
+            return null;
+        });
     }
 
     static boolean checkObjectGroupCouldBeCompact(List<S3ObjectMetadata> objectGroup, long startOffset,
@@ -279,6 +330,9 @@ public class StreamObjectCompactor {
         int expiredObjectCount = compactedObjectIds.size();
         // limit the expired objects compaction step to EXPIRED_OBJECTS_CLEAN_UP_STEP
         for (int i = 0; i < expiredObjectCount; ) {
+            if (shouldStop()) {
+                return;
+            }
             int start = i;
             int end = Math.min(i + EXPIRED_OBJECTS_CLEAN_UP_STEP, expiredObjectCount);
             List<Long> subCompactedObjectIds = new ArrayList<>(compactedObjectIds.subList(start, end));
@@ -335,7 +389,7 @@ public class StreamObjectCompactor {
             this.objectStorage = objectStorage;
         }
 
-        public Optional<CompactStreamObjectRequest> compact() throws ExecutionException, InterruptedException {
+        Optional<CompactStreamObjectRequest> compact(BooleanSupplier shouldStop) throws ExecutionException, InterruptedException {
             long nextBlockPosition = 0;
             long objectSize = 0;
             long compactedStartOffset = objectGroup.get(0).startOffset();
@@ -353,6 +407,9 @@ public class StreamObjectCompactor {
             for (S3ObjectMetadata object : objectGroup) {
                 try (ObjectReader reader = ObjectReader.reader(object, objectStorage)) {
                     ObjectReader.BasicObjectInfo basicObjectInfo = reader.basicObjectInfo().get();
+                    if (shouldStop.getAsBoolean()) {
+                        return cancel(writer, indexes);
+                    }
                     ByteBuf subIndexes = ByteBufAlloc.byteBuffer(basicObjectInfo.indexBlock().count() * DataBlockIndex.BLOCK_INDEX_SIZE, STREAM_OBJECT_COMPACTION_WRITE);
                     Iterator<DataBlockIndex> it = basicObjectInfo.indexBlock().iterator();
                     long validDataBlockStartPosition = 0;
@@ -381,15 +438,17 @@ public class StreamObjectCompactor {
                         nextBlockPosition += dataBlock.size();
                         lastIndex = dataBlock;
                     }
+                    indexes.addComponent(true, subIndexes);
                     writer.copyWrite(object, validDataBlockStartPosition, basicObjectInfo.dataBlockSize());
                     objectSize += basicObjectInfo.dataBlockSize() - validDataBlockStartPosition;
-                    indexes.addComponent(true, subIndexes);
                     compactedObjectIds.add(object.objectId());
                 } catch (Throwable t) {
                     LOGGER.error("[COPY_WRITE_FAILED] streamId={}, objectId={}, {}", streamId, object.objectId(), t.getMessage());
-                    indexes.release();
-                    writer.release();
+                    cancel(writer, indexes);
                     throw t;
+                }
+                if (shouldStop.getAsBoolean()) {
+                    return cancel(writer, indexes);
                 }
             }
             if (lastIndex != null) {
@@ -406,6 +465,12 @@ public class StreamObjectCompactor {
             List<CompactOperations> operations = compactedObjectIds.stream().map(id -> CompactOperations.DELETE).collect(Collectors.toList());
             return Optional.of(new CompactStreamObjectRequest(objectId, objectSize, streamId, streamEpoch,
                 compactedStartOffset, compactedEndOffset, compactedObjectIds, operations, ObjectAttributes.builder().bucket(writer.bucketId()).build().attributes()));
+        }
+
+        private Optional<CompactStreamObjectRequest> cancel(Writer writer, CompositeByteBuf indexes) {
+            indexes.release();
+            releaseWriter(writer, objectId);
+            return Optional.empty();
         }
     }
 
@@ -432,24 +497,38 @@ public class StreamObjectCompactor {
             this.operations = new ArrayList<>(objectGroup.size());
         }
 
-        public Optional<CompactStreamObjectRequest> compact() throws ExecutionException, InterruptedException {
-            CompositeObjectWriter objectWriter = CompositeObject.writer(objectStorage.writer(new WriteOptions(), ObjectUtils.genKey(0, objectId)));
+        Optional<CompactStreamObjectRequest> compact(BooleanSupplier shouldStop) throws ExecutionException, InterruptedException {
+            Writer writer = objectStorage.writer(new WriteOptions(), ObjectUtils.genKey(0, objectId));
+            CompositeObjectWriter objectWriter = CompositeObject.writer(writer);
             List<ObjectReader> readers = new ArrayList<>();
-            objectGroup.stream().map(object -> ObjectReader.reader(object, objectStorage)).forEach(reader -> {
-                // warm up
-                reader.basicObjectInfo();
-                readers.add(reader);
-            });
+            boolean closed = false;
             try {
+                for (S3ObjectMetadata object : objectGroup) {
+                    if (shouldStop.getAsBoolean()) {
+                        return Optional.empty();
+                    }
+                    ObjectReader reader = ObjectReader.reader(object, objectStorage);
+                    reader.basicObjectInfo();
+                    readers.add(reader);
+                }
                 for (int i = 0; i < objectGroup.size(); i++) {
+                    if (shouldStop.getAsBoolean()) {
+                        return Optional.empty();
+                    }
+                    ObjectReader.BasicObjectInfo info = readers.get(i).basicObjectInfo().get();
+                    if (shouldStop.getAsBoolean()) {
+                        return Optional.empty();
+                    }
                     S3ObjectMetadata objectMetadata = objectGroup.get(i);
                     ObjectAttributes attributes = ObjectAttributes.from(objectMetadata.attributes());
-                    ObjectReader objectReader = readers.get(i);
                     if (attributes.type() == Composite) {
-                        compactCompositeObject(objectMetadata, objectReader, objectWriter);
+                        compactCompositeObject(objectMetadata, (BasicObjectInfoExt) info, objectWriter);
                     } else {
-                        compactNormalObject(objectMetadata, objectReader, objectWriter);
+                        compactNormalObject(objectMetadata, info, objectWriter);
                     }
+                }
+                if (shouldStop.getAsBoolean()) {
+                    return Optional.empty();
                 }
                 List<ObjectStreamRange> ranges = objectWriter.getStreamRanges();
                 if (ranges.isEmpty()) {
@@ -460,28 +539,31 @@ public class StreamObjectCompactor {
                         NOOP_OFFSET, NOOP_OFFSET, compactedObjectIds, operations, ObjectAttributes.DEFAULT.attributes()));
                 } else {
                     objectWriter.close().get();
+                    closed = true;
                     int attributes = ObjectAttributes.builder().bucket(objectWriter.bucketId()).type(Composite).build().attributes();
                     ObjectStreamRange range = ranges.get(0);
                     return Optional.of(new CompactStreamObjectRequest(objectId, objectWriter.size(), streamId, streamEpoch,
                         range.getStartOffset(), range.getEndOffset(), compactedObjectIds, operations, attributes));
                 }
             } finally {
-                readers.forEach(ObjectReader::close);
+                // A cancellation can leave prefetches in flight. Release their buffers once the reads finish.
+                readers.forEach(reader -> reader.basicObjectInfo().whenComplete((info, ex) -> reader.close()));
+                if (!closed) {
+                    releaseWriter(writer, objectId);
+                }
             }
-
         }
 
-        private void compactNormalObject(S3ObjectMetadata objectMetadata, ObjectReader objectReader,
-            ObjectWriter objectWriter) throws ExecutionException, InterruptedException {
-            objectWriter.addComponent(objectMetadata, objectReader.basicObjectInfo().get().indexBlock().indexes());
+        private void compactNormalObject(S3ObjectMetadata objectMetadata, ObjectReader.BasicObjectInfo info,
+            ObjectWriter objectWriter) {
+            objectWriter.addComponent(objectMetadata, info.indexBlock().indexes());
             // keep the data for the linked object
             compactedObjectIds.add(objectMetadata.objectId());
             operations.add(CompactOperations.KEEP_DATA);
         }
 
-        private void compactCompositeObject(S3ObjectMetadata objectMetadata, ObjectReader objectReader,
+        private void compactCompositeObject(S3ObjectMetadata objectMetadata, BasicObjectInfoExt info,
             ObjectWriter objectWriter) throws ExecutionException, InterruptedException {
-            BasicObjectInfoExt info = (BasicObjectInfoExt) objectReader.basicObjectInfo().get();
             List<ObjectIndex> linkedObjectIndexes = info.objectsBlock().indexes();
             List<DataBlockIndex> dataBlockIndexes = info.indexBlock().indexes();
 

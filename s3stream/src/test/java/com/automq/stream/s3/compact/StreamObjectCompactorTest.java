@@ -36,6 +36,8 @@ import com.automq.stream.s3.objects.CompactStreamObjectRequest;
 import com.automq.stream.s3.objects.ObjectAttributes;
 import com.automq.stream.s3.objects.ObjectManager;
 import com.automq.stream.s3.operator.MemoryObjectStorage;
+import com.automq.stream.s3.operator.ObjectStorage;
+import com.automq.stream.s3.operator.Writer;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -53,6 +55,7 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiPredicate;
 import java.util.stream.Collectors;
@@ -76,13 +79,17 @@ import static com.automq.stream.s3.objects.ObjectAttributes.Type.Composite;
 import static com.automq.stream.s3.objects.ObjectAttributes.Type.Normal;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -339,6 +346,205 @@ class StreamObjectCompactorTest {
         }
     }
 
+    private StreamObjectCompactor prepareCompactor() throws Exception {
+        List<S3ObjectMetadata> objects = prepareData();
+        objectStorage = spy(objectStorage);
+        when(stream.streamId()).thenReturn(streamId);
+        when(stream.streamEpoch()).thenReturn(4L);
+        when(stream.confirmOffset()).thenReturn(33L);
+        when(objectManager.getStreamObjects(streamId, 0, 33, Integer.MAX_VALUE))
+            .thenReturn(CompletableFuture.completedFuture(objects));
+        when(objectManager.prepareObject(eq(1), anyLong())).thenReturn(CompletableFuture.completedFuture(5L))
+            .thenReturn(CompletableFuture.completedFuture(6L));
+        when(objectManager.compactStreamObject(any())).thenReturn(CompletableFuture.completedFuture(null));
+        return builder().objectManager(objectManager).objectStorage(objectStorage).stream(stream)
+            .groupSizeThreshold(1024 * 1024).build();
+    }
+
+    private Writer spyOnOutputWriter() {
+        String output = ObjectUtils.genKey(0, 5);
+        Writer writer = spy(objectStorage.writer(new ObjectStorage.WriteOptions(), output));
+        doReturn(writer).when(objectStorage).writer(any(), eq(output));
+        return writer;
+    }
+
+    private void verifyOnlyPreparedOutputDiscarded() {
+        ArgumentCaptor<CompactStreamObjectRequest> captor = ArgumentCaptor.forClass(CompactStreamObjectRequest.class);
+        verify(objectManager).compactStreamObject(captor.capture());
+        CompactStreamObjectRequest cleanup = captor.getValue();
+        assertEquals(ObjectUtils.NOOP_OBJECT_ID, cleanup.getObjectId());
+        assertEquals(streamId, cleanup.getStreamId());
+        assertEquals(4L, cleanup.getStreamEpoch());
+        assertEquals(ObjectUtils.NOOP_OFFSET, cleanup.getStartOffset());
+        assertEquals(ObjectUtils.NOOP_OFFSET, cleanup.getEndOffset());
+        assertEquals(List.of(5L), cleanup.getSourceObjectIds());
+        assertEquals(List.of(DELETE), cleanup.getOperations());
+        assertTrue(objectStorage.getDeleteObjectKeys().isEmpty());
+    }
+
+    /**
+     * Closing during the first commit must preserve its output and prevent allocation for the next group.
+     */
+    @Test
+    void testCloseBetweenGroups() throws Exception {
+        StreamObjectCompactor compactor = prepareCompactor();
+        when(objectManager.compactStreamObject(any())).thenAnswer(invocation -> {
+            when(stream.isClosed()).thenReturn(true);
+            return CompletableFuture.completedFuture(null);
+        });
+
+        compactor.compact0(MAJOR);
+
+        verify(objectManager).prepareObject(eq(1), anyLong());
+        verify(objectManager).compactStreamObject(any());
+        assertTrue(objectStorage.contains(ObjectUtils.genKey(0, 5)));
+        assertTrue(objectStorage.getDeleteObjectKeys().isEmpty());
+    }
+
+    /**
+     * A close while allocating an object ID must stop both merge strategies before opening a writer.
+     */
+    @ParameterizedTest
+    @EnumSource(value = StreamObjectCompactor.CompactionType.class, names = {"MAJOR", "MAJOR_V1"})
+    void testCloseDuringPrepare(StreamObjectCompactor.CompactionType type) throws Exception {
+        StreamObjectCompactor compactor = prepareCompactor();
+        when(objectManager.prepareObject(eq(1), anyLong())).thenAnswer(invocation -> {
+            when(stream.isClosed()).thenReturn(true);
+            return CompletableFuture.completedFuture(5L);
+        });
+
+        compactor.compact0(type);
+
+        verify(objectManager).prepareObject(eq(1), anyLong());
+        verifyOnlyPreparedOutputDiscarded();
+        verify(objectStorage, never()).writer(any(), any());
+        assertFalse(objectStorage.contains(ObjectUtils.genKey(0, 5)));
+    }
+
+    /**
+     * If the stream closes as the upload completes, discard only the output, including for a composite manifest.
+     */
+    @ParameterizedTest
+    @EnumSource(value = StreamObjectCompactor.CompactionType.class, names = {"MAJOR", "MAJOR_V1"})
+    void testCloseAfterUpload(StreamObjectCompactor.CompactionType type) throws Exception {
+        StreamObjectCompactor compactor = prepareCompactor();
+        Writer writer = spyOnOutputWriter();
+        doAnswer(invocation -> {
+            when(stream.isClosed()).thenReturn(true);
+            return invocation.callRealMethod();
+        }).when(writer).close();
+
+        compactor.compact0(type);
+
+        verify(writer).close();
+        verifyOnlyPreparedOutputDiscarded();
+        verify(objectManager).prepareObject(eq(1), anyLong());
+        assertTrue(objectStorage.contains(ObjectUtils.genKey(0, 1)));
+        assertTrue(objectStorage.contains(ObjectUtils.genKey(0, 2)));
+    }
+
+    /**
+     * If the stream closes while reading the first index, do not start another read or copy that object.
+     */
+    @ParameterizedTest
+    @EnumSource(value = StreamObjectCompactor.CompactionType.class, names = {"MAJOR", "MAJOR_V1"})
+    void testCloseDuringIndexRead(StreamObjectCompactor.CompactionType type) throws Exception {
+        StreamObjectCompactor compactor = prepareCompactor();
+        Writer writer = spyOnOutputWriter();
+        doAnswer(invocation -> {
+            when(stream.isClosed()).thenReturn(true);
+            return invocation.callRealMethod();
+        }).when(objectStorage).rangeRead(any(), eq(ObjectUtils.genKey(0, 1)), anyLong(), anyLong());
+
+        compactor.compact0(type);
+
+        verify(objectStorage, never()).rangeRead(any(), eq(ObjectUtils.genKey(0, 2)), anyLong(), anyLong());
+        verify(writer, never()).copyWrite(any(), anyLong(), anyLong());
+        verify(writer, never()).close();
+        verify(writer).release();
+        verifyOnlyPreparedOutputDiscarded();
+    }
+
+    /**
+     * Closing after the first copy must release the incomplete writer without copying the second source.
+     */
+    @Test
+    void testCloseDuringPhysicalMerge() throws Exception {
+        StreamObjectCompactor compactor = prepareCompactor();
+        Writer writer = spyOnOutputWriter();
+        doAnswer(invocation -> {
+            when(stream.isClosed()).thenReturn(true);
+            return invocation.callRealMethod();
+        }).when(writer).copyWrite(any(), anyLong(), anyLong());
+
+        compactor.compact0(MAJOR);
+
+        verify(writer).copyWrite(any(), anyLong(), anyLong());
+        verify(writer).release();
+        verify(writer, never()).close();
+        verifyOnlyPreparedOutputDiscarded();
+    }
+
+    /**
+     * A copy failure during close must release its writer and reservation, even when the cleanup RPC fails.
+     */
+    @Test
+    void testFailedCopyDuringClose() throws Exception {
+        StreamObjectCompactor compactor = prepareCompactor();
+        Writer writer = spyOnOutputWriter();
+        IllegalStateException failure = new IllegalStateException("copy failed");
+        doAnswer(invocation -> {
+            when(stream.isClosed()).thenReturn(true);
+            throw failure;
+        }).when(writer).copyWrite(any(), anyLong(), anyLong());
+        when(objectManager.compactStreamObject(any())).thenReturn(CompletableFuture.failedFuture(new TimeoutException()));
+
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> compactor.compact0(MAJOR)));
+        verify(writer).release();
+        verifyOnlyPreparedOutputDiscarded();
+    }
+
+    /**
+     * A missing reply does not prove the commit failed, even when the stream has since closed.
+     */
+    @Test
+    void testAmbiguousCommitPreservesOutput() throws Exception {
+        StreamObjectCompactor compactor = prepareCompactor();
+        TimeoutException timeout = new TimeoutException();
+        when(objectManager.compactStreamObject(any())).thenAnswer(invocation -> {
+            when(stream.isClosed()).thenReturn(true);
+            return CompletableFuture.failedFuture(timeout);
+        });
+
+        ExecutionException error = assertThrows(ExecutionException.class, () -> compactor.compact0(MAJOR));
+
+        assertSame(timeout, error.getCause());
+        verify(objectManager).prepareObject(eq(1), anyLong());
+        assertTrue(objectStorage.contains(ObjectUtils.genKey(0, 5)));
+        assertTrue(objectStorage.getDeleteObjectKeys().isEmpty());
+    }
+
+    /**
+     * The expired-object cleanup loop must honor a close between batches without preparing a new object.
+     */
+    @Test
+    void testCloseBetweenCleanupBatches() throws Exception {
+        List<S3ObjectMetadata> objects = LongStream.rangeClosed(0, EXPIRED_OBJECTS_CLEAN_UP_STEP)
+            .mapToObj(i -> s3ObjectMetadata(i, i, i + 1, 1, Normal)).collect(Collectors.toList());
+        when(stream.startOffset()).thenReturn((long) objects.size());
+        when(objectManager.getStreamObjects(anyLong(), anyLong(), anyLong(), anyInt()))
+            .thenReturn(CompletableFuture.completedFuture(objects));
+        when(objectManager.compactStreamObject(any())).thenAnswer(invocation -> {
+            when(stream.isClosed()).thenReturn(true);
+            return CompletableFuture.completedFuture(null);
+        });
+
+        builder().objectManager(objectManager).objectStorage(objectStorage).stream(stream).build().compact0(CLEANUP);
+
+        verify(objectManager).compactStreamObject(any());
+        verify(objectManager, never()).prepareObject(anyInt(), anyLong());
+    }
+
     @Test
     public void testCleanup() throws ExecutionException, InterruptedException {
         List<S3ObjectMetadata> objects = prepareData();
@@ -370,7 +576,7 @@ class StreamObjectCompactorTest {
         List<S3ObjectMetadata> objects = prepareData();
 
         CompactStreamObjectRequest req = new CompactByPhysicalMerge(streamId, 0L, 14L,
-            objects.subList(0, 2), 5, 5000, objectStorage).compact().get();
+            objects.subList(0, 2), 5, 5000, objectStorage).compact(() -> false).get();
         // verify compact request
         assertEquals(DATA_BUCKET_ID, ObjectAttributes.from(req.getAttributes()).bucket());
         assertEquals(5, req.getObjectId());
@@ -788,7 +994,7 @@ class StreamObjectCompactorTest {
         List<S3ObjectMetadata> metadataList = prepareData();
         // composite compact two normal objects
         CompactByCompositeObject compact = new CompactByCompositeObject(streamId, 0L, 0L, metadataList.subList(0, 2), 5, objectStorage);
-        CompactStreamObjectRequest req = compact.compact().get();
+        CompactStreamObjectRequest req = compact.compact(() -> false).get();
         assertEquals(ObjectAttributes.Type.Composite, ObjectAttributes.from(req.getAttributes()).type());
         assertEquals(DATA_BUCKET_ID, ObjectAttributes.from(req.getAttributes()).bucket());
         assertEquals(5, req.getObjectId());
@@ -827,7 +1033,7 @@ class StreamObjectCompactorTest {
 
         // compact object5 and object6, expect the composite object contains 16 ~ 18 and delete object1
         compact = new CompactByCompositeObject(streamId, 0L, 17L, List.of(object5Metadata, object6Metadata), 7, objectStorage);
-        req = compact.compact().get();
+        req = compact.compact(() -> false).get();
         assertEquals(ObjectAttributes.Type.Composite, ObjectAttributes.from(req.getAttributes()).type());
         assertEquals(DATA_BUCKET_ID, ObjectAttributes.from(req.getAttributes()).bucket());
         assertEquals(7, req.getObjectId());

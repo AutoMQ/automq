@@ -78,6 +78,7 @@ import software.amazon.awssdk.services.s3.LegacyMd5Plugin;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3AsyncClientBuilder;
 import software.amazon.awssdk.services.s3.S3CrtAsyncClientBuilder;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
@@ -447,6 +448,13 @@ public class AwsObjectStorage extends AbstractObjectStorage {
         CompletedMultipartUpload multipartUpload = CompletedMultipartUpload.builder().parts(completedParts).build();
         CompleteMultipartUploadRequest request = CompleteMultipartUploadRequest.builder().bucket(bucket).key(path).uploadId(uploadId).multipartUpload(multipartUpload).build();
         return writeControlClient().completeMultipartUpload(request).thenApply(resp -> null);
+    }
+
+    @Override
+    public CompletableFuture<Void> abortMultipartUpload(WriteOptions options, String path, String uploadId) {
+        AbortMultipartUploadRequest request = AbortMultipartUploadRequest.builder()
+            .bucket(bucket).key(path).uploadId(uploadId).build();
+        return writeControlClient().abortMultipartUpload(request).thenApply(resp -> null);
     }
 
     public CompletableFuture<Void> doDeleteObjects(List<String> objectKeys) {

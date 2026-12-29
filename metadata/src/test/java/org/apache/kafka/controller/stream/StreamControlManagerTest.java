@@ -86,6 +86,7 @@ import org.apache.kafka.timeline.SnapshotRegistry;
 import org.apache.kafka.timeline.TimelineHashSet;
 
 import com.automq.stream.s3.CompositeObjectWriter;
+import com.automq.stream.s3.Config;
 import com.automq.stream.s3.DataBlockIndex;
 import com.automq.stream.s3.DefaultByteBufSupplier;
 import com.automq.stream.s3.ObjectReader;
@@ -2545,6 +2546,138 @@ public class StreamControlManagerTest {
             ));
         ControllerResult<CommitStreamSetObjectResponseData> result5 = manager.commitStreamSetObject(commitRequest1);
         assertEquals(Errors.OFFSET_NOT_MATCHED.code(), result5.response().errorCode());
+    }
+
+    private void setUpCompactionWithPreparedOutput() {
+        LogContext context = new LogContext();
+        SnapshotRegistry registry = new SnapshotRegistry(context);
+        objectControlManager = new S3ObjectControlManager(quorumController, registry, context, "test",
+            new Config().objectRetentionTimeInSecond(1), objectStorage, featureControlManager::autoMQVersion, time);
+        manager = new StreamControlManager(quorumController, registry, context, objectControlManager,
+            clusterControlManager, featureControlManager, replicationControlManager, objectStorage, time);
+        manager.replay(new NodeWALMetadataRecord().setNodeId(BROKER0).setNodeEpoch(BROKER_EPOCH0));
+        createAndOpenStream(BROKER0, EPOCH1);
+        for (long id : List.of(1L, 2L, 4L)) {
+            objectControlManager.replay(new S3ObjectRecord().setObjectId(id).setObjectState(S3ObjectState.COMMITTED.toByte()));
+        }
+        objectControlManager.replay(new S3ObjectRecord().setObjectId(3L).setObjectState(S3ObjectState.PREPARED.toByte())
+            .setTimestamp(time.milliseconds() + TimeUnit.HOURS.toMillis(1)));
+    }
+
+    private S3ObjectRecord assertOnlyOutputDiscarded(ControllerResult<CommitStreamObjectResponseData> result) {
+        assertEquals(1, result.records().size());
+        S3ObjectRecord destroy = assertInstanceOf(S3ObjectRecord.class, result.records().get(0).message());
+        assertEquals(3L, destroy.objectId());
+        assertEquals(S3ObjectState.MARK_DESTROYED.toByte(), destroy.objectState());
+        return destroy;
+    }
+
+    /**
+     * A fenced compaction can retire only its prepared output. A retry after a lost success reply
+     * must leave the committed object and all of its sources alone.
+     */
+    @Test
+    void testFencedCompactionDiscardsOnlyPreparedOutput() throws Exception {
+        setUpCompactionWithPreparedOutput();
+        String output = ObjectUtils.genKey(0, 3L);
+        String source = writeArchiveComposite(output, 1L, 0L);
+
+        CommitStreamObjectRequestData request = commitStreamObject(3L, 0L, 100L, List.of(1L, 2L));
+        ControllerResult<CommitStreamObjectResponseData> rejected = manager.commitStreamObject(request);
+        assertEquals(Errors.STREAM_FENCED.code(), rejected.response().errorCode());
+        S3ObjectRecord destroy = assertOnlyOutputDiscarded(rejected);
+        assertEquals(ObjectAttributes.MATCH_ALL_BUCKET, ObjectAttributes.from(destroy.attributes()).bucket());
+        objectControlManager.replay(destroy);
+        assertFalse(objectControlManager.preparedObjectsTimeouts.containsKey(3L));
+        assertTrue(manager.commitStreamObject(request).records().isEmpty());
+
+        ControllerResult<CommitStreamObjectResponseData> retry = manager.commitStreamObject(request.setObjectId(4L));
+        assertEquals(Errors.STREAM_FENCED.code(), retry.response().errorCode());
+        assertTrue(retry.records().isEmpty());
+        assertTrue(manager.commitStreamObject(request.setObjectId(NOOP_OBJECT_ID)).records().isEmpty());
+
+        // Advance both retention windows, well before the original one-hour prepare deadline.
+        when(quorumController.notifyS3ObjectDeleted(any(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
+        time.sleep(1100L);
+        objectControlManager.checkS3ObjectsLifecycle();
+        time.sleep(1100L);
+        objectControlManager.checkS3ObjectsLifecycle();
+        verify(quorumController).notifyS3ObjectDeleted(any(), eq(List.of(3L)));
+        assertEquals(Set.of(output), objectStorage.getDeleteObjectKeys());
+        assertTrue(objectStorage.contains(source));
+    }
+
+    /**
+     * Closing keeps the stream epoch until the next open. The cancellation must reclaim the ID
+     * through ordinary cleanup without publishing anything in the closed stream.
+     */
+    @Test
+    void testDiscardPreparedOutputWhileClosed() {
+        setUpCompactionWithPreparedOutput();
+        ControllerResult<CloseStreamResponse> close = manager.closeStream(BROKER0, BROKER_EPOCH0,
+            new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH1));
+        assertEquals(Errors.NONE.code(), close.response().errorCode());
+        replay(manager, close.records());
+        CommitStreamObjectRequestData cleanup = commitStreamObject(NOOP_OBJECT_ID, ObjectUtils.NOOP_OFFSET,
+            ObjectUtils.NOOP_OFFSET, List.of(3L)).setStreamEpoch(EPOCH1).setOperations(List.of(CompactOperations.DELETE.value()));
+
+        ControllerResult<CommitStreamObjectResponseData> result = manager.commitStreamObject(cleanup);
+
+        assertEquals(Errors.NONE.code(), result.response().errorCode());
+        assertEquals(2, result.records().size());
+        S3ObjectRecord destroy = assertInstanceOf(S3ObjectRecord.class, result.records().get(0).message());
+        assertEquals(3L, destroy.objectId());
+        assertEquals(S3ObjectState.MARK_DESTROYED.toByte(), destroy.objectState());
+        assertEquals(3L, assertInstanceOf(RemoveS3StreamObjectRecord.class, result.records().get(1).message()).objectId());
+        replay(manager, result.records());
+        assertEquals(StreamState.CLOSED, manager.streamsMetadata().get(STREAM0).currentState());
+        assertTrue(manager.streamsMetadata().get(STREAM0).streamObjects().isEmpty());
+    }
+
+    /**
+     * A cancelled merge requests a shallow delete of just its reserved ID. It can still be reclaimed
+     * after the stream changes hands, but a stale node must not be able to change metadata.
+     */
+    @Test
+    void testDiscardPreparedOutputAfterStreamReopens() {
+        setUpCompactionWithPreparedOutput();
+        CommitStreamObjectRequestData cleanup = commitStreamObject(NOOP_OBJECT_ID, ObjectUtils.NOOP_OFFSET,
+            ObjectUtils.NOOP_OFFSET, List.of(3L)).setOperations(List.of(CompactOperations.DELETE.value()));
+        ControllerResult<CommitStreamObjectResponseData> stale = manager.commitStreamObject(cleanup.setNodeEpoch(-1));
+        assertEquals(Errors.NODE_EPOCH_EXPIRED.code(), stale.response().errorCode());
+        assertTrue(stale.records().isEmpty());
+
+        ControllerResult<CommitStreamObjectResponseData> result = manager.commitStreamObject(cleanup.setNodeEpoch(BROKER_EPOCH0));
+        assertEquals(Errors.STREAM_FENCED.code(), result.response().errorCode());
+        objectControlManager.replay(assertOnlyOutputDiscarded(result));
+        assertTrue(manager.commitStreamObject(cleanup).records().isEmpty());
+        assertTrue(manager.commitStreamObject(cleanup.setSourceObjectIds(List.of(1L))).records().isEmpty());
+    }
+
+    /**
+     * If a source disappeared, discard the provisional commit records and retire only the new object.
+     */
+    @Test
+    void testRejectedCompactionWithMissingSource() {
+        setUpCompactionWithPreparedOutput();
+        CommitStreamObjectRequestData request = commitStreamObject(3L, 0L, 100L, List.of(1L, 99L)).setStreamEpoch(EPOCH1);
+        ControllerResult<CommitStreamObjectResponseData> result = manager.commitStreamObject(request);
+        assertEquals(Errors.COMPACTED_OBJECTS_NOT_FOUND.code(), result.response().errorCode());
+        assertOnlyOutputDiscarded(result);
+    }
+
+    /**
+     * An Archive protection change during upload must leave protected sources intact and reclaim the rejected output.
+     */
+    @Test
+    void testRejectedCompactionOverlappingArchive() {
+        setUpCompactionWithPreparedOutput();
+        manager.replay((S3StreamArchiveRecord) archiveMetadata(0L, 0L, 0L, 100L, 0L, 0L, 0L).toRecord().message());
+        CommitStreamObjectRequestData request = commitStreamObject(3L, 0L, 100L, List.of(1L, 2L)).setStreamEpoch(EPOCH1);
+        assertTrue(manager.commitStreamObject(request.setNodeEpoch(-1)).records().isEmpty());
+        ControllerResult<CommitStreamObjectResponseData> result = manager.commitStreamObject(request.setNodeEpoch(BROKER_EPOCH0));
+        assertEquals(Errors.STREAM_ARCHIVE_STATE_CONFLICT.code(), result.response().errorCode());
+        assertOnlyOutputDiscarded(result);
     }
 
     @Test

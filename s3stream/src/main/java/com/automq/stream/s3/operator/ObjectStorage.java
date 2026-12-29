@@ -135,6 +135,13 @@ public interface ObjectStorage {
     }
 
     /**
+     * Discard the parts of an unfinished upload without deleting an object at the same path.
+     */
+    default CompletableFuture<Void> abortMultipartUpload(WriteOptions options, String path, String uploadId) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException());
+    }
+
+    /**
      * List objects under a prefix in lexicographic key order.
      *
      * @param options prefix, exclusive cursor, and result bound

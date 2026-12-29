@@ -216,17 +216,24 @@ public class MultiPartWriter implements Writer {
 
     @Override
     public CompletableFuture<Void> release() {
-        List<CompletableFuture<ObjectStorage.ObjectStorageCompletedPart>> partsToWait = parts;
+        CompletableFuture<?>[] partsToWait = parts.toArray(new CompletableFuture<?>[0]);
         if (objectPart != null) {
-            // skip waiting for pending part
-            partsToWait = partsToWait.subList(0, partsToWait.size() - 1);
+            // The pending part will never upload, but an in-flight copy may still append to its buffer.
+            partsToWait[partsToWait.length - 1] = objectPart.lastRangeReadCf;
         }
-        // wait for all ongoing uploading parts to finish and release pending part
-        return CompletableFuture.allOf(partsToWait.toArray(new CompletableFuture[0])).whenComplete((nil, ex) -> {
+        CompletableFuture<Void> released = CompletableFuture.allOf(partsToWait).whenComplete((nil, ex) -> {
             if (objectPart != null) {
                 objectPart.release();
             }
         });
+        if (closeCf != null) {
+            return released;
+        }
+        // Wait for dispatched parts even on failure so that none can finish after the abort.
+        CompletableFuture<Void> abort = released.handle((nil, ex) -> null)
+            .thenCompose(nil -> uploadIdCf)
+            .thenCompose(id -> operator.abortMultipartUpload(writeOptions, path, id));
+        return CompletableFuture.allOf(released, abort);
     }
 
     @Override
