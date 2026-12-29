@@ -221,6 +221,11 @@ class ConnectServiceBase(KafkaPathResolverMixin, Service):
     def get_connector_status(self, name, node=None):
         return self._rest('/connectors/' + name + '/status', node=node)
 
+    # AutoMQ inject start
+    def get_connector_offsets(self, name, node=None):
+        return self._rest('/connectors/' + name + '/offsets', node=node)['offsets']
+    # AutoMQ inject end
+
     def restart_connector(self, name, node=None, **kwargs):
         return self._rest_with_retry('/connectors/' + name + '/restart', node=node, method="POST", **kwargs)
 

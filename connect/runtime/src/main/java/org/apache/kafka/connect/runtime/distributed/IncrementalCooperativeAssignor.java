@@ -16,9 +16,11 @@
  */
 package org.apache.kafka.connect.runtime.distributed;
 
+import org.apache.kafka.common.errors.RetriableException;
 import org.apache.kafka.common.utils.ExponentialBackoff;
 import org.apache.kafka.common.utils.LogContext;
 import org.apache.kafka.common.utils.Time;
+import org.apache.kafka.connect.runtime.distributed.ConnectorAwareAssignmentPlanner.Plan;
 import org.apache.kafka.connect.runtime.distributed.WorkerCoordinator.ConnectorsAndTasks;
 import org.apache.kafka.connect.runtime.distributed.WorkerCoordinator.WorkerLoad;
 import org.apache.kafka.connect.storage.ClusterConfigState;
@@ -78,7 +80,16 @@ public class IncrementalCooperativeAssignor implements ConnectAssignor {
 
     private int numSuccessiveRevokingRebalances;
 
+    // AutoMQ inject start
+    private final boolean connectorAwareAssignment;
+
     public IncrementalCooperativeAssignor(LogContext logContext, Time time, int maxDelay) {
+        this(logContext, time, maxDelay, DistributedConfig.CONNECTOR_AWARE_ASSIGNMENT_ENABLE_DEFAULT);
+    }
+
+    IncrementalCooperativeAssignor(LogContext logContext, Time time, int maxDelay, boolean connectorAwareAssignment) {
+        this.connectorAwareAssignment = connectorAwareAssignment;
+        // AutoMQ inject end
         this.log = logContext.logger(IncrementalCooperativeAssignor.class);
         this.time = time;
         this.maxDelay = maxDelay;
@@ -95,6 +106,37 @@ public class IncrementalCooperativeAssignor implements ConnectAssignor {
         // in which case, the exponential backoff delay should be 0 which would return the backoff delay to be 0 always
         this.consecutiveRevokingRebalancesBackoff = new ExponentialBackoff(maxDelay == 0 ? 0 : 1, 40, maxDelay, 0);
     }
+
+    // AutoMQ inject start
+    // Stage the leader's mutable state until the plan is valid. JoinGroup already
+    // supplied a fresh, mutable copy of each member's assignment for this round.
+    private IncrementalCooperativeAssignor(IncrementalCooperativeAssignor source) {
+        this.log = source.log;
+        this.time = source.time;
+        this.maxDelay = source.maxDelay;
+        this.connectorAwareAssignment = source.connectorAwareAssignment;
+        this.consecutiveRevokingRebalancesBackoff = source.consecutiveRevokingRebalancesBackoff;
+        // Keep previousRevocation local to this round. The planner uses reported owners directly.
+        // Carrying revocations forward would let one unconfirmed revocation erase the history
+        // of unrelated lost tasks and cause them to be reassigned before the delay expires.
+        this.previousRevocation = new ConnectorsAndTasks.Builder().build();
+        this.candidateWorkersForReassignment = new LinkedHashSet<>();
+        copyStateFrom(source);
+    }
+
+    private void copyStateFrom(IncrementalCooperativeAssignor source) {
+        // Assignment snapshots are replaced, never mutated after publication.
+        previousAssignment = source.previousAssignment;
+        previousMembers = Set.copyOf(source.previousMembers);
+        previousGenerationId = source.previousGenerationId;
+        candidateWorkersForReassignment.clear();
+        candidateWorkersForReassignment.addAll(source.candidateWorkersForReassignment);
+        scheduledRebalance = source.scheduledRebalance;
+        delay = source.delay;
+        revokedInPrevious = source.revokedInPrevious;
+        numSuccessiveRevokingRebalances = source.numSuccessiveRevokingRebalances;
+    }
+    // AutoMQ inject end
 
     @Override
     public Map<String, ByteBuffer> performAssignment(String leaderId, String protocol,
@@ -202,6 +244,23 @@ public class IncrementalCooperativeAssignor implements ConnectAssignor {
             int currentGenerationId,
             Map<String, ConnectorsAndTasks> memberAssignments
     ) {
+        // AutoMQ inject start
+        if (!connectorAwareAssignment) {
+            return computeAssignment(configSnapshot, lastCompletedGenerationId, currentGenerationId, memberAssignments);
+        }
+        IncrementalCooperativeAssignor round = new IncrementalCooperativeAssignor(this);
+        ClusterAssignment result = round.computeAssignment(configSnapshot, lastCompletedGenerationId, currentGenerationId, memberAssignments);
+        copyStateFrom(round);
+        return result;
+    }
+
+    private ClusterAssignment computeAssignment(
+            ClusterConfigState configSnapshot,
+            int lastCompletedGenerationId,
+            int currentGenerationId,
+            Map<String, ConnectorsAndTasks> memberAssignments
+    ) {
+        // AutoMQ inject end
         // Base set: The previous assignment of connectors-and-tasks is a standalone snapshot that
         // can be used to calculate derived sets
         log.debug("Previous assignments: {}", previousAssignment);
@@ -244,6 +303,17 @@ public class IncrementalCooperativeAssignor implements ConnectAssignor {
         // Derived set: The set of deleted connectors-and-tasks is a derived set from the set
         // difference of previous - configured
         ConnectorsAndTasks deleted = diff(previousAssignment, configured);
+        // AutoMQ inject start
+        if (connectorAwareAssignment) {
+            // A new leader may have no history. Protect incomplete configurations only
+            // while the connector exists, since its inconsistency marker can outlive it.
+            ConnectorsAndTasks stale = diff(activeAssignments, configured);
+            deleted.connectors().addAll(stale.connectors());
+            deleted.tasks().addAll(stale.tasks());
+            deleted.tasks().removeIf(task -> configuredConnectors.contains(task.connector())
+                    && configSnapshot.inconsistentConnectors().contains(task.connector()));
+        }
+        // AutoMQ inject end
         log.debug("Deleted assignments: {}", deleted);
 
         // The connectors and tasks that are currently running on more than one worker each
@@ -289,10 +359,20 @@ public class IncrementalCooperativeAssignor implements ConnectAssignor {
         handleLostAssignments(lostAssignments, lostAssignmentsToReassignBuilder, nextWorkerAssignment);
         ConnectorsAndTasks lostAssignmentsToReassign = lostAssignmentsToReassignBuilder.build();
 
+        // AutoMQ inject start
+        // Use the same quotas for both revocations and assignments.
+        Plan taskPlan = connectorAwareAssignment
+                ? planTasks(currentGenerationId, configuredTasks, nextWorkerAssignment, created,
+                        lostAssignmentsToReassign, configSnapshot.inconsistentConnectors())
+                : null;
+        // AutoMQ inject end
+
         // Do not revoke resources for re-assignment while a delayed rebalance is active
         if (delay == 0) {
+            // AutoMQ inject start
             Map<String, ConnectorsAndTasks> loadBalancingRevocations =
-                    performLoadBalancingRevocations(configured, nextWorkerAssignment);
+                    performLoadBalancingRevocations(configured, nextWorkerAssignment, taskPlan);
+            // AutoMQ inject end
 
             // If this round and the previous round involved revocation, we will calculate a delay for
             // the next round when revoking rebalance would be allowed. Note that delay could be 0, in which
@@ -333,7 +413,12 @@ public class IncrementalCooperativeAssignor implements ConnectAssignor {
             }
         } else {
             log.debug("Delayed rebalance is active. Delaying {}ms before revoking connectors and tasks: {}", delay, toRevoke);
-            revokedInPrevious = false;
+            // AutoMQ inject start
+            // Early rejoins must not cancel a pending revocation backoff.
+            if (!connectorAwareAssignment || !lostAssignments.isEmpty()) {
+                revokedInPrevious = false;
+            }
+            // AutoMQ inject end
         }
 
         // The complete set of connectors and tasks that should be newly-assigned during this round
@@ -343,7 +428,9 @@ public class IncrementalCooperativeAssignor implements ConnectAssignor {
                 .build();
 
         assignConnectors(nextWorkerAssignment, toAssign.connectors());
-        assignTasks(nextWorkerAssignment, toAssign.tasks());
+        // AutoMQ inject start
+        assignTasks(nextWorkerAssignment, toAssign.tasks(), taskPlan);
+        // AutoMQ inject end
 
         Map<String, Collection<String>> nextConnectorAssignments = nextWorkerAssignment.stream()
                 .collect(Collectors.toMap(
@@ -386,6 +473,50 @@ public class IncrementalCooperativeAssignor implements ConnectAssignor {
                 diff(nextTaskAssignments, revokedTasks)
         );
     }
+
+    // AutoMQ inject start
+    private Plan planTasks(int generation, Set<ConnectorTaskId> configured, List<WorkerLoad> workers,
+                           ConnectorsAndTasks created, ConnectorsAndTasks recovered, Set<String> inconsistent) {
+        Set<ConnectorTaskId> assignable = new HashSet<>(created.tasks());
+        assignable.addAll(recovered.tasks());
+        Map<String, Collection<ConnectorTaskId>> current = new HashMap<>();
+        for (WorkerLoad worker : workers) {
+            current.put(worker.worker(), worker.tasks());
+        }
+        // Incomplete configurations are excluded from quotas, but their live tasks must keep running.
+        if (!inconsistent.isEmpty()) {
+            current.replaceAll((worker, tasks) -> tasks.stream().filter(configured::contains).collect(Collectors.toSet()));
+            assignable.removeIf(task -> inconsistent.contains(task.connector()));
+        }
+        try {
+            Plan plan = ConnectorAwareAssignmentPlanner.plan(configured, current, assignable);
+            plan.validate(current, assignable);
+            return plan;
+        } catch (RuntimeException e) {
+            log.error("Task assignment failed, generation={}, workers={}, configuredTasks={}, assignableTasks={}",
+                    generation, workers.size(), configured.size(), assignable.size(), e);
+            throw new TaskAssignmentException(e);
+        }
+    }
+
+    private void assignTasks(List<WorkerLoad> workers, Collection<ConnectorTaskId> tasks, Plan plan) {
+        if (plan == null) {
+            assignTasks(workers, tasks);
+            return;
+        }
+        for (WorkerLoad worker : workers) {
+            worker.tasks().addAll(plan.assignments().getOrDefault(worker.worker(), Collections.emptyList()));
+        }
+    }
+
+    private static final class TaskAssignmentException extends RetriableException {
+        private static final long serialVersionUID = 1L;
+
+        private TaskAssignmentException(Throwable cause) {
+            super("Failed to plan a complete cooperative task assignment", cause);
+        }
+    }
+    // AutoMQ inject end
 
     private ConnectorsAndTasks computePreviousAssignment(Map<String, ConnectorsAndTasks> toRevoke,
                                                          Map<String, Collection<String>> connectorAssignments,
@@ -492,15 +623,23 @@ public class IncrementalCooperativeAssignor implements ConnectAssignor {
                     log.debug("Assigning connector id {} to member {}", connector, worker.worker());
                     worker.assign(connector);
                 }
-                candidateWorkerIterator = candidateWorkerLoad.iterator();
-                for (ConnectorTaskId task : lostAssignments.tasks()) {
-                    if (!candidateWorkerIterator.hasNext()) {
-                        candidateWorkerIterator = candidateWorkerLoad.iterator();
+                // AutoMQ inject start
+                if (connectorAwareAssignment) {
+                    // Recovered tasks fill connector deficits, even when several
+                    // workers joined while the original owner was missing.
+                    lostAssignmentsToReassign.addTasks(lostAssignments.tasks());
+                } else {
+                    candidateWorkerIterator = candidateWorkerLoad.iterator();
+                    for (ConnectorTaskId task : lostAssignments.tasks()) {
+                        if (!candidateWorkerIterator.hasNext()) {
+                            candidateWorkerIterator = candidateWorkerLoad.iterator();
+                        }
+                        WorkerLoad worker = candidateWorkerIterator.next();
+                        log.debug("Assigning task id {} to member {}", task, worker.worker());
+                        worker.assign(task);
                     }
-                    WorkerLoad worker = candidateWorkerIterator.next();
-                    log.debug("Assigning task id {} to member {}", task, worker.worker());
-                    worker.assign(task);
                 }
+                // AutoMQ inject end
             } else {
                 log.debug("No single candidate worker was found to assign lost tasks. Treating lost tasks as new tasks");
                 lostAssignmentsToReassign.addAll(lostAssignments);
@@ -632,7 +771,10 @@ public class IncrementalCooperativeAssignor implements ConnectAssignor {
      */
     private Map<String, ConnectorsAndTasks> performLoadBalancingRevocations(
             ConnectorsAndTasks configured,
-            Collection<WorkerLoad> workers
+            // AutoMQ inject start
+            Collection<WorkerLoad> workers,
+            Plan taskPlan
+            // AutoMQ inject end
     ) {
         if (log.isTraceEnabled()) {
             workers.forEach(wl -> log.trace(
@@ -659,12 +801,11 @@ public class IncrementalCooperativeAssignor implements ConnectAssignor {
                 workers,
                 WorkerLoad::connectors
         );
-        Map<String, Set<ConnectorTaskId>> taskRevocations = loadBalancingRevocations(
-                "task",
-                configured.tasks().size(),
-                workers,
-                WorkerLoad::tasks
-        );
+        // AutoMQ inject start
+        Map<String, ? extends Collection<ConnectorTaskId>> taskRevocations = taskPlan == null
+                ? loadBalancingRevocations("task", configured.tasks().size(), workers, WorkerLoad::tasks)
+                : taskPlan.revocations();
+        // AutoMQ inject end
 
         connectorRevocations.forEach((worker, revoked) ->
                 result.computeIfAbsent(worker, w -> new ConnectorsAndTasks.Builder()).addConnectors(revoked)
