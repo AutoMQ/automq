@@ -57,6 +57,7 @@ public class MultiPartWriter implements Writer {
     private final AtomicLong totalWriteSize = new AtomicLong(0L);
     private String uploadId;
     private CompletableFuture<Void> closeCf;
+    private volatile CompletableFuture<Void> releaseCf;
     private ObjectPart objectPart = null;
 
     public MultiPartWriter(ObjectStorage.WriteOptions writeOptions, ObjectStorage operator, String path,
@@ -89,6 +90,10 @@ public class MultiPartWriter implements Writer {
 
     @Override
     public CompletableFuture<Void> write(ByteBuf data) {
+        if (releaseCf != null) {
+            data.release();
+            return failedAfterRelease();
+        }
         totalWriteSize.addAndGet(data.readableBytes());
 
         CompletableFuture<Void> prefixCf = CompletableFuture.completedFuture(null);
@@ -99,8 +104,12 @@ public class MultiPartWriter implements Writer {
                 objectPart.write(data.readRetainedSlice(prefixSize));
                 prefixCf = objectPart.getFuture();
             }
-            objectPart.upload();
-            objectPart = null;
+            ObjectPart previous = objectPart;
+            uploadCurrentPart();
+            if (releaseCf != null) {
+                data.release();
+                return previous.getFuture().thenCompose(nil -> failedAfterRelease());
+            }
         }
         if (objectPart == null) {
             objectPart = new ObjectPart(writeOptions.throttleStrategy());
@@ -109,11 +118,13 @@ public class MultiPartWriter implements Writer {
 
         objectPart.write(data);
         if (objectPart.size() > maxMergeWriteSize || objectPart.size() == Integer.MAX_VALUE) {
-            objectPart.upload();
-            // finish current part.
-            this.objectPart = null;
+            uploadCurrentPart();
         }
         return CompletableFuture.allOf(prefixCf, objectPart.getFuture());
+    }
+
+    private CompletableFuture<Void> failedAfterRelease() {
+        return CompletableFuture.failedFuture(new IllegalStateException("Multipart writer released"));
     }
 
     @Override
@@ -136,7 +147,7 @@ public class MultiPartWriter implements Writer {
             return;
         }
         long nextStart = start;
-        for (; ; ) {
+        while (releaseCf == null) {
             long currentEnd = Math.min(nextStart + Writer.MAX_PART_SIZE, end);
             copyWrite0(sourceObjectMateData, nextStart, currentEnd);
             nextStart = currentEnd;
@@ -148,7 +159,7 @@ public class MultiPartWriter implements Writer {
 
     private void crossBucketCopyWrite(S3ObjectMetadata sourceObjectMateData, long start, long end) {
         long nextStart = start;
-        while (nextStart < end) {
+        while (releaseCf == null && nextStart < end) {
             if (objectPart == null) {
                 objectPart = new ObjectPart(writeOptions.throttleStrategy());
             }
@@ -156,14 +167,16 @@ public class MultiPartWriter implements Writer {
             long currentEnd = Math.min(nextStart + chunkSize, end);
             objectPart.readAndWrite(sourceObjectMateData, nextStart, currentEnd);
             if (objectPart.size() > minPartSize || objectPart.size() == Integer.MAX_VALUE) {
-                objectPart.upload();
-                objectPart = null;
+                uploadCurrentPart();
             }
             nextStart = currentEnd;
         }
     }
 
     public void copyWrite0(S3ObjectMetadata sourceObjectMateData, long start, long end) {
+        if (releaseCf != null) {
+            return;
+        }
         long targetSize = end - start;
         if (objectPart == null) {
             if (targetSize < minPartSize) {
@@ -178,17 +191,22 @@ public class MultiPartWriter implements Writer {
                 if (readAndWriteCopyEnd > start) {
                     objectPart.readAndWrite(sourceObjectMateData, start, readAndWriteCopyEnd);
                 }
-                objectPart.upload();
-                this.objectPart = null;
+                uploadCurrentPart();
                 copyWrite0(sourceObjectMateData, readAndWriteCopyEnd, end);
             } else {
                 objectPart.readAndWrite(sourceObjectMateData, start, end);
                 if (objectPart.size() > minPartSize || objectPart.size() == Integer.MAX_VALUE) {
-                    objectPart.upload();
-                    this.objectPart = null;
+                    uploadCurrentPart();
                 }
             }
         }
+    }
+
+    private void uploadCurrentPart() {
+        // Upload may synchronously invoke a failure callback that calls release().
+        ObjectPart part = this.objectPart;
+        this.objectPart = null;
+        part.upload();
     }
 
     @Override
@@ -197,14 +215,16 @@ public class MultiPartWriter implements Writer {
             return closeCf;
         }
 
+        if (releaseCf != null) {
+            return releaseCf.thenCompose(nil -> failedAfterRelease());
+        }
+        closeCf = new CompletableFuture<>();
         if (objectPart != null) {
             // force upload the last part which can be smaller than minPartSize.
-            objectPart.upload();
-            objectPart = null;
+            uploadCurrentPart();
         }
 
         S3ObjectMetrics.recordReadyCloseStage(timerUtil.elapsedAs(TimeUnit.NANOSECONDS));
-        closeCf = new CompletableFuture<>();
         CompletableFuture<Void> uploadDoneCf = uploadIdCf.thenCompose(uploadId -> CompletableFuture.allOf(parts.toArray(new CompletableFuture[0])));
         FutureUtil.propagate(uploadDoneCf.thenCompose(nil -> operator.completeMultipartUpload(writeOptions, path, uploadId, genCompleteParts())), closeCf);
         closeCf.whenComplete((nil, ex) -> {
@@ -216,17 +236,20 @@ public class MultiPartWriter implements Writer {
 
     @Override
     public CompletableFuture<Void> release() {
-        List<CompletableFuture<ObjectStorage.ObjectStorageCompletedPart>> partsToWait = parts;
-        if (objectPart != null) {
-            // skip waiting for pending part
-            partsToWait = partsToWait.subList(0, partsToWait.size() - 1);
-        }
-        // wait for all ongoing uploading parts to finish and release pending part
-        return CompletableFuture.allOf(partsToWait.toArray(new CompletableFuture[0])).whenComplete((nil, ex) -> {
-            if (objectPart != null) {
-                objectPart.release();
+        synchronized (this) {
+            if (releaseCf != null) {
+                return releaseCf.copy();
             }
-        });
+            releaseCf = new CompletableFuture<>();
+        }
+        ObjectPart pending = objectPart;
+        objectPart = null;
+        List<CompletableFuture<ObjectStorage.ObjectStorageCompletedPart>> submitted = pending == null
+            ? parts : parts.subList(0, parts.size() - 1);
+        CompletableFuture<Void> uploads = CompletableFuture.allOf(submitted.toArray(new CompletableFuture[0]));
+        CompletableFuture<Void> cleanup = pending == null ? uploads : CompletableFuture.allOf(uploads, pending.discard());
+        FutureUtil.propagate(cleanup, releaseCf);
+        return releaseCf.copy();
     }
 
     @Override
@@ -252,6 +275,7 @@ public class MultiPartWriter implements Writer {
         private CompositeByteBuf partBuf = ByteBufAlloc.compositeByteBuffer();
         private CompletableFuture<Void> lastRangeReadCf = CompletableFuture.completedFuture(null);
         private long size;
+        private volatile boolean discarded;
 
         public ObjectPart(ThrottleStrategy throttleStrategy) {
             this.throttleStrategy = throttleStrategy;
@@ -286,12 +310,15 @@ public class MultiPartWriter implements Writer {
             size += end - start;
             // TODO: parallel read and sequence add.
             this.lastRangeReadCf = lastRangeReadCf
-                .thenCompose(nil ->
-                    operator.rangeRead(
+                .thenCompose(nil -> {
+                    if (discarded) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    return operator.rangeRead(
                         new ReadOptions().throttleStrategy(throttleStrategy).bucket(s3ObjectMetadata.bucket()),
                         s3ObjectMetadata.key(), start, end)
-                )
-                .thenAccept(buf -> partBuf.addComponent(true, buf));
+                        .thenAccept(buf -> partBuf.addComponent(true, buf));
+                });
         }
 
         public void upload() {
@@ -307,7 +334,11 @@ public class MultiPartWriter implements Writer {
 
         private void upload0() {
             TimerUtil timerUtil = new TimerUtil();
-            FutureUtil.propagate(uploadIdCf.thenCompose(uploadId -> operator.uploadPart(writeOptions, path, uploadId, partNumber, partBuf)), partCf);
+            FutureUtil.propagate(uploadIdCf.whenComplete((uploadId, ex) -> {
+                if (ex != null) {
+                    partBuf.release();
+                }
+            }).thenCompose(uploadId -> operator.uploadPart(writeOptions, path, uploadId, partNumber, partBuf)), partCf);
             partCf.whenComplete((nil, ex) -> {
                 S3ObjectMetrics.recordUploadPartStage(timerUtil.elapsedAs(TimeUnit.NANOSECONDS));
             });
@@ -321,8 +352,12 @@ public class MultiPartWriter implements Writer {
             return partCf.thenApply(nil -> null);
         }
 
-        public void release() {
-            partBuf.release();
+        private CompletableFuture<Void> discard() {
+            discarded = true;
+            return lastRangeReadCf.whenComplete((nil, ex) -> {
+                partBuf.release();
+                partCf.completeExceptionally(ex == null ? new IllegalStateException("Multipart writer released") : ex);
+            });
         }
     }
 
