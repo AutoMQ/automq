@@ -23,20 +23,30 @@ import com.automq.stream.s3.ByteBufAlloc;
 import com.automq.stream.s3.exceptions.ObjectNotExistException;
 import com.automq.stream.s3.metadata.ObjectUtils;
 import com.automq.stream.utils.FutureUtil;
+import com.automq.stream.utils.IdURI;
 import com.automq.stream.utils.Utils;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -44,8 +54,14 @@ import java.util.stream.Collectors;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 
 @Tag("S3Unit")
 public class LocalFileObjectStorageTest {
@@ -88,6 +104,83 @@ public class LocalFileObjectStorageTest {
             exception = FutureUtil.cause(e);
         }
         assertEquals(ObjectNotExistException.class, Optional.ofNullable(exception).map(Throwable::getClass).orElse(null));
+    }
+
+    /** Closing a local writer releases every opened channel, including when its atomic directory already exists. */
+    @ParameterizedTest(name = "atomicDirectoryExists={0}")
+    @ValueSource(booleans = {false, true})
+    public void testWriterClosesAllFileChannels(boolean atomicDirectoryExists, @TempDir Path directory) throws Exception {
+        LocalFileObjectStorage storage = new LocalFileObjectStorage(BucketURI.parse(
+            new IdURI(LocalFileObjectStorage.BUCKET_ID, "file", directory.toString(), Collections.emptyMap())));
+        storage.availableSpace.set(1024);
+        if (atomicDirectoryExists) {
+            Files.createDirectories(directory.resolve("atomic"));
+        }
+        List<FileChannel> openedChannels = new ArrayList<>();
+        ByteBuf data = Unpooled.wrappedBuffer("payload".getBytes(StandardCharsets.UTF_8));
+        try {
+            Writer writer;
+            try (MockedStatic<FileChannel> channels = mockStatic(FileChannel.class, CALLS_REAL_METHODS)) {
+                channels.when(() -> FileChannel.open(any(Path.class), any(OpenOption[].class))).thenAnswer(invocation -> {
+                    FileChannel result = (FileChannel) invocation.callRealMethod();
+                    openedChannels.add(result);
+                    return result;
+                });
+                writer = storage.writer(new ObjectStorage.WriteOptions(), "nested/object");
+            }
+            assertFalse(openedChannels.isEmpty());
+            writer.write(data).get(5, TimeUnit.SECONDS);
+            writer.close().get(5, TimeUnit.SECONDS);
+            writer.release().get(5, TimeUnit.SECONDS);
+            assertEquals(0, data.refCnt());
+
+            ByteBuf read = storage.rangeRead(new ObjectStorage.ReadOptions(), "nested/object", 0, -1L)
+                .get(5, TimeUnit.SECONDS);
+            try {
+                assertEquals("payload", read.toString(StandardCharsets.UTF_8));
+            } finally {
+                read.release();
+            }
+            await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                for (FileChannel each : openedChannels) {
+                    assertFalse(each.isOpen());
+                }
+            });
+        } finally {
+            for (FileChannel each : openedChannels) {
+                each.close();
+            }
+            if (data.refCnt() > 0) {
+                data.release();
+            }
+            storage.close();
+        }
+    }
+
+    /** An opening failure reaches the write future unchanged and releases the caller's input buffer. */
+    @Test
+    public void testWriterOpenFailureReleasesInput(@TempDir Path directory) {
+        LocalFileObjectStorage storage = new LocalFileObjectStorage(BucketURI.parse(
+            new IdURI(LocalFileObjectStorage.BUCKET_ID, "file", directory.toString(), Collections.emptyMap())));
+        IOException failure = new IOException("open failed");
+        ByteBuf data = Unpooled.wrappedBuffer(new byte[] {1});
+        try {
+            Writer writer;
+            try (MockedStatic<FileChannel> channels = mockStatic(FileChannel.class, CALLS_REAL_METHODS)) {
+                channels.when(() -> FileChannel.open(any(Path.class), any(OpenOption[].class))).thenThrow(failure);
+                writer = storage.writer(new ObjectStorage.WriteOptions(), "object");
+            }
+            CompletableFuture<Void> write = writer.write(data);
+
+            CompletionException exception = assertThrows(CompletionException.class, write::join);
+            assertSame(failure, FutureUtil.cause(exception));
+            assertEquals(0, data.refCnt());
+        } finally {
+            if (data.refCnt() > 0) {
+                data.release();
+            }
+            storage.close();
+        }
     }
 
     @Test
