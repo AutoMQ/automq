@@ -217,7 +217,7 @@ public class DataBlockReader {
                 return directBuf;
             });
         } else {
-            return throttleBucket.asScheduler().consume(end - start + 1, bucketCallbackExecutor)
+            return throttleBucket.asScheduler().consume(end - start, bucketCallbackExecutor)
                 .thenCompose(v ->
                     objectStorage.rangeRead(new ReadOptions().throttleStrategy(ThrottleStrategy.COMPACTION).bucket(metadata.bucket()), objectKey, start, end).thenApply(buf -> {
                         // convert heap buffer to direct buffer
