@@ -148,12 +148,14 @@ public class CompositeObjectReader implements ObjectReader {
                 }
                 long indexBlockPosition = buf.getLong(readableBytes - FOOTER_SIZE);
                 int indexBlockSize = buf.getInt(readableBytes - 40);
-                ByteBuf objectsBlockBuf = buf.retainedSlice(0, (int) indexBlockPosition);
-                ByteBuf indexesBlockBuf = buf.retainedSlice((int) indexBlockPosition, indexBlockSize);
-                buf.release();
+                ByteBuf objectsBlockBuf = buf.slice(0, (int) indexBlockPosition);
+                ByteBuf indexesBlockBuf = buf.slice((int) indexBlockPosition, indexBlockSize);
                 IndexBlock indexBlock = new IndexBlock(indexesBlockBuf);
                 ObjectsBlock objectsBlock = new ObjectsBlock(objectsBlockBuf, indexBlock.count());
-                basicObjectInfoCf.complete(new BasicObjectInfoExt(objectsBlock, new IndexBlock(indexesBlockBuf)));
+                BasicObjectInfoExt info = new BasicObjectInfoExt(objectsBlock, indexBlock);
+                // IndexBlock takes the original reference; retain one for ObjectsBlock to release on close.
+                objectsBlockBuf.retain();
+                basicObjectInfoCf.complete(info);
             } catch (Throwable e) {
                 buf.release();
                 basicObjectInfoCf.completeExceptionally(e);
