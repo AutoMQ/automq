@@ -273,7 +273,7 @@ public class LocalFileObjectStorage implements ObjectStorage {
     private void acquireSpace(int size, Runnable task) {
         boolean acquired = false;
         synchronized (availableSpace) {
-            if (availableSpace.get() > size) {
+            if (availableSpace.get() >= size) {
                 availableSpace.addAndGet(-size);
                 acquired = true;
             } else {
