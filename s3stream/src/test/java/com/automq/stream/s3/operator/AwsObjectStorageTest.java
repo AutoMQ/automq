@@ -3,12 +3,14 @@ package com.automq.stream.s3.operator;
 import com.automq.stream.s3.TestUtils;
 import com.automq.stream.s3.metrics.operations.S3Operation;
 import com.automq.stream.s3.network.NetworkBandwidthLimiter;
+import com.sun.net.httpserver.HttpServer;
 
 import org.apache.commons.lang3.tuple.Pair;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -30,10 +32,15 @@ import io.netty.buffer.Unpooled;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.SdkSystemSetting;
 import software.amazon.awssdk.core.async.AsyncRequestBody;
+import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
+import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
 import software.amazon.awssdk.core.exception.ApiCallTimeoutException;
+import software.amazon.awssdk.services.s3.LegacyMd5Plugin;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
+import software.amazon.awssdk.services.s3.S3AsyncClientBuilder;
 import software.amazon.awssdk.services.s3.S3CrtAsyncClientBuilder;
 import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
@@ -67,6 +74,81 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class AwsObjectStorageTest {
+
+    /**
+     * Given a default Java S3 client URI, when newS3Client builds the client, then it configures
+     * WHEN_REQUIRED checksum modes and attaches LegacyMd5Plugin for S3-compatible providers such as OSS/COS.
+     */
+    @Tag("S3Unit")
+    @Test
+    void testJavaS3ClientUsesLegacyMd5PluginAndWhenRequiredChecksums() {
+        AwsObjectStorage storage = new AwsObjectStorage(mock(S3AsyncClient.class), "bucket");
+        S3AsyncClientBuilder javaBuilder = mock(S3AsyncClientBuilder.class, org.mockito.Mockito.RETURNS_SELF);
+        when(javaBuilder.build()).thenReturn(mock(S3AsyncClient.class));
+        try (var s3Factory = org.mockito.Mockito.mockStatic(S3AsyncClient.class)) {
+            s3Factory.when(S3AsyncClient::builder).thenReturn(javaBuilder);
+            BucketURI uri = BucketURI.parse("0@s3://bucket?region=ap-southeast-1");
+            try (S3AsyncClient ignored = storage.newS3Client(uri, List.of(), AwsObjectStorage.Configuration.fromBucketURI(uri))) {
+                verify(javaBuilder).addPlugin(any(LegacyMd5Plugin.class));
+                verify(javaBuilder).requestChecksumCalculation(RequestChecksumCalculation.WHEN_REQUIRED);
+                verify(javaBuilder).responseChecksumValidation(ResponseChecksumValidation.WHEN_REQUIRED);
+            }
+        } finally {
+            storage.close();
+        }
+    }
+
+    /**
+     * Given a real Java S3 client built by newS3Client, when DeleteObjects is sent to an S3-compatible endpoint
+     * (such as Aliyun OSS/Tencent COS), then LegacyMd5Plugin attaches a valid Content-MD5 header matching the body.
+     */
+    @Tag("S3Unit")
+    @Test
+    void testDeleteObjectsSendsContentMd5Header() throws Exception {
+        AtomicReference<String> contentMd5Header = new AtomicReference<>();
+        AtomicReference<byte[]> capturedBody = new AtomicReference<>();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            byte[] body = exchange.getRequestBody().readAllBytes();
+            capturedBody.set(body);
+            contentMd5Header.set(exchange.getRequestHeaders().getFirst("Content-MD5"));
+            byte[] resp = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                + "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+                + "<Deleted><Key>__automq/readiness_check/normal_obj/1</Key></Deleted>"
+                + "</DeleteResult>").getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/xml");
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+
+        AwsObjectStorage factory = new AwsObjectStorage(mock(S3AsyncClient.class), "test-bucket");
+        S3AsyncClient realClient = null;
+        AwsObjectStorage storage = null;
+        try {
+            BucketURI uri = BucketURI.parse("0@s3://test-bucket?region=ap-southeast-1&pathStyle=true&endpoint=http://127.0.0.1:"
+                + server.getAddress().getPort());
+            AwsCredentialsProvider creds = StaticCredentialsProvider.create(AwsBasicCredentials.create("ak", "sk"));
+            realClient = factory.newS3Client(uri, List.of(creds), AwsObjectStorage.Configuration.fromBucketURI(uri));
+            storage = new AwsObjectStorage(realClient, "test-bucket");
+            storage.doDeleteObjects(List.of("__automq/readiness_check/normal_obj/1")).get(10, TimeUnit.SECONDS);
+
+            byte[] requestBytes = capturedBody.get();
+            Assertions.assertNotNull(requestBytes);
+            String expectedMd5 = Base64.getEncoder().encodeToString(MessageDigest.getInstance("MD5").digest(requestBytes));
+            Assertions.assertEquals(expectedMd5, contentMd5Header.get());
+        } finally {
+            if (storage != null) {
+                storage.close();
+            } else if (realClient != null) {
+                realClient.close();
+            }
+            factory.close();
+            server.stop(0);
+        }
+    }
 
     /**
      * CRT keeps PUTs single-request while AutoMQ retains ownership of multipart uploads and precomputed checksums.
