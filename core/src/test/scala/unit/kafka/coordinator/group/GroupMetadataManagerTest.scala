@@ -51,7 +51,7 @@ import org.apache.kafka.server.metrics.KafkaYammerMetrics
 import org.apache.kafka.server.util.{KafkaScheduler, MockTime}
 import org.apache.kafka.storage.internals.log.{AppendOrigin, FetchDataInfo, FetchIsolation, LogAppendInfo, LogOffsetMetadata, VerificationGuard}
 import org.junit.jupiter.api.Assertions._
-import org.junit.jupiter.api.{AfterEach, BeforeEach, Test}
+import org.junit.jupiter.api.{AfterEach, BeforeEach, Tag, Test}
 import org.mockito.{ArgumentCaptor, ArgumentMatchers}
 import org.mockito.ArgumentMatchers.{any, anyInt, anyLong, anyShort}
 import org.mockito.Mockito.{mock, reset, times, verify, when}
@@ -1856,6 +1856,33 @@ class GroupMetadataManagerTest {
       any(),
       any())
     verify(replicaManager, times(2)).getMagic(any())
+  }
+
+  /** Invokes the hook under the group lock and expires offsets even if the hook fails. */
+  @Tag("S3Unit")
+  @Test
+  def testOffsetCleanupHook(): Unit = {
+    val topicPartition = new TopicPartition("topic", 0)
+    val group = groupMetadataManager.addGroup(new GroupMetadata(groupId, Empty, time))
+    groupMetadataManager.addOwnedPartition(groupPartitionId)
+    val expiringOffset = OffsetAndMetadata(0L, "", time.milliseconds(), time.milliseconds() + 1)
+    group.initializeOffsets(Map(topicPartition -> CommitRecordMetadataAndOffset(Some(0L), expiringOffset)),
+      immutable.Map.empty)
+    mockGetPartition()
+    expectAppendMessage(Errors.NONE)
+    var calls = 0
+    groupMetadataManager.registerOffsetCleanupHook { currentGroup =>
+      assertSame(group, currentGroup)
+      assertTrue(currentGroup.lock.isHeldByCurrentThread)
+      assertEquals(Some(expiringOffset), currentGroup.offset(topicPartition))
+      calls += 1
+      throw new IllegalStateException("cleanup hook failure")
+    }
+
+    time.sleep(2)
+    groupMetadataManager.cleanupGroupMetadata()
+    assertEquals(1, calls)
+    assertEquals(None, group.offset(topicPartition))
   }
 
   @Test
