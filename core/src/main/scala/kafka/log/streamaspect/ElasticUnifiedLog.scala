@@ -80,6 +80,29 @@ class ElasticUnifiedLog(_logStartOffset: Long,
 
     def getLocalLog(): ElasticLog = elasticLog
 
+    def recordRoutedBatch(batch: ElasticProducerStateManager.RoutedBatch): Unit = lock.synchronized {
+        val manager = producerStateManager.asInstanceOf[ElasticProducerStateManager]
+        manager.useLastBatchInSnapshots()
+        manager.recordRoutedBatch(batch)
+        manager.applyRoutedBatches(logEndOffset)
+    }
+
+    def applyRoutedProducerState(): Unit = lock.synchronized {
+        producerStateManager.asInstanceOf[ElasticProducerStateManager].applyRoutedBatches(logEndOffset)
+    }
+
+    def persistRoutedProducerState(): CompletableFuture[Void] = lock.synchronized {
+        if (confirmOffset().messageOffset < logEndOffset) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Mirrored data is not yet confirmed by the WAL"))
+        }
+        val manager = producerStateManager.asInstanceOf[ElasticProducerStateManager]
+        manager.applyRoutedBatches(logEndOffset)
+        manager.persistRoutedState()
+    }
+
+    override protected def inferEarlierProducerDuplicates: Boolean =
+        !elasticLog.metaStream.hasRoutedProducerState()
+
     def confirmOffset(): LogOffsetMetadata = {
         elasticLog.confirmOffset
     }

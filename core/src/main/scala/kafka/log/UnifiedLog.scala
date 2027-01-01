@@ -1043,6 +1043,8 @@ class UnifiedLog(@volatile var logStartOffset: Long,
     updatedLogStartOffset
   }
 
+  protected def inferEarlierProducerDuplicates: Boolean = true
+
   private def analyzeAndValidateProducerState(appendOffsetMetadata: LogOffsetMetadata,
                                               records: MemoryRecords,
                                               origin: AppendOrigin,
@@ -1059,7 +1061,7 @@ class UnifiedLog(@volatile var logStartOffset: Long,
         if (origin == AppendOrigin.CLIENT) {
           val maybeLastEntry = producerStateManager.lastEntry(batch.producerId)
 
-          val duplicateBatch = maybeLastEntry.flatMap(_.findDuplicateBatch(batch))
+          val duplicateBatch = maybeLastEntry.flatMap(_.findDuplicateBatch(batch, inferEarlierProducerDuplicates))
           if (duplicateBatch.isPresent) {
             return (updatedProducers, completedTxns.toList, Some(duplicateBatch.get()))
           }
