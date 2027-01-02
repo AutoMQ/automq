@@ -20,8 +20,15 @@
 package com.automq.stream.utils;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
@@ -38,6 +45,74 @@ public class AsyncSemaphoreTest {
     @BeforeEach
     void setup() {
         semaphore = new AsyncSemaphore(10); // Initialize with 10 permits
+    }
+
+    /**
+     * Returning to zero after an overdraft must dispatch queued work just as a new acquire would be admitted.
+     */
+    @Tag("S3Unit")
+    @ParameterizedTest(name = "exceptionalRelease={0}")
+    @ValueSource(booleans = {false, true})
+    void testQueuedTasksResumeAtZeroPermits(boolean exceptionalRelease) {
+        Queue<Runnable> scheduled = new ArrayDeque<>();
+        List<Integer> executionOrder = new ArrayList<>();
+        CompletableFuture<Void> exactBudget = new CompletableFuture<>();
+        CompletableFuture<Void> overdraft = new CompletableFuture<>();
+        CompletableFuture<Void> firstQueued = new CompletableFuture<>();
+        CompletableFuture<Void> secondQueued = new CompletableFuture<>();
+        try {
+            assertTrue(semaphore.acquire(10, () -> {
+                executionOrder.add(1);
+                return exactBudget;
+            }, scheduled::add));
+            assertTrue(semaphore.acquire(1, () -> {
+                executionOrder.add(2);
+                return overdraft;
+            }, scheduled::add));
+            assertFalse(semaphore.acquire(2, () -> {
+                executionOrder.add(3);
+                return firstQueued;
+            }, scheduled::add));
+            assertFalse(semaphore.acquire(3, () -> {
+                executionOrder.add(4);
+                return secondQueued;
+            }, scheduled::add));
+            assertEquals(-1, semaphore.permits());
+            assertTrue(scheduled.isEmpty(), "Negative permits must leave queued work waiting");
+
+            if (exceptionalRelease) {
+                overdraft.completeExceptionally(new IllegalStateException("read failed"));
+            } else {
+                overdraft.complete(null);
+            }
+
+            assertEquals(0, semaphore.permits());
+            assertEquals(1, scheduled.size(), "Zero permits must dispatch the first queued task");
+            assertEquals(List.of(1, 2), executionOrder);
+            scheduled.remove().run();
+            assertEquals(List.of(1, 2, 3), executionOrder);
+            assertEquals(-2, semaphore.permits());
+            assertTrue(scheduled.isEmpty());
+            assertFalse(exactBudget.isDone());
+
+            firstQueued.complete(null);
+            assertEquals(0, semaphore.permits());
+            assertEquals(1, scheduled.size());
+            scheduled.remove().run();
+            assertEquals(List.of(1, 2, 3, 4), executionOrder);
+            assertEquals(-3, semaphore.permits());
+
+            secondQueued.complete(null);
+            assertEquals(0, semaphore.permits());
+            exactBudget.complete(null);
+            assertEquals(10, semaphore.permits());
+            assertFalse(semaphore.requiredRelease());
+        } finally {
+            List.of(exactBudget, overdraft, firstQueued, secondQueued).forEach(each -> each.complete(null));
+            while (!scheduled.isEmpty()) {
+                scheduled.remove().run();
+            }
+        }
     }
 
     @Test
@@ -156,20 +231,20 @@ public class AsyncSemaphoreTest {
         assertEquals(2, executedTaskNum.get()); // Task should not execute yet
         assertTrue(semaphore.requiredRelease()); // Release required due to non-positive permits
 
-        // Release permits from task1
+        // Reaching zero dispatches task3, whose exception immediately returns its permit.
         task1.complete(null);
-        assertEquals(0, semaphore.permits()); // Permits should be restored and not acquired by task3
-        assertEquals(2, executedTaskNum.get()); // Task3 should not execute
+        assertEquals(0, semaphore.permits()); // Task3 has already returned its permit after throwing
+        assertEquals(3, executedTaskNum.get()); // Task3 executes as soon as permits reach zero
         assertTrue(semaphore.requiredRelease()); // Release required due to non-positive permits
 
         // Release permits from task2
         task2.complete(null);
-        // Permits should be restored and acquired by task3, but task3 throw an exception, so the permits should be restored
+        // Task3 has already run, so task2 restores the full capacity without executing it again.
         assertEquals(10, semaphore.permits());
-        assertEquals(3, executedTaskNum.get()); // Task3 should execute
+        assertEquals(3, executedTaskNum.get()); // Task3 must not execute again
         assertFalse(semaphore.requiredRelease()); // No release required
 
-        // Release permits from task3
+        // This future was never returned by the throwing task and must not release permits again.
         task3.completeExceptionally(task3Exception);
         assertEquals(10, semaphore.permits()); // Permits should be restored even if task3 completes exceptionally
     }

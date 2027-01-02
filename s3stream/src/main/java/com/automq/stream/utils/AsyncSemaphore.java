@@ -74,7 +74,7 @@ public class AsyncSemaphore {
 
     synchronized void release(long requiredPermits) {
         permits += requiredPermits;
-        if (permits > 0) {
+        if (permits >= 0) {
             AsyncSemaphoreTask t = tasks.poll();
             if (t != null) {
                 // use executor to reset the thread stack to avoid stack overflow
